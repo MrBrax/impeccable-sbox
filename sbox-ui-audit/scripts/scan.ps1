@@ -1,0 +1,662 @@
+<#
+.SYNOPSIS
+  Static detector for s&box Razor/SCSS UI: engine-compatibility errors, AI-slop tells,
+  legibility and theming problems. The s&box counterpart of `impeccable detect`.
+
+.DESCRIPTION
+  Scans .scss, .razor, .razor.cs (and .cs files that subclass Panel/PanelComponent).
+  Every finding is a *lead to verify*, not a verdict: open the file, read the context,
+  and confirm on the live UI (see reference/live-inspection.md) before reporting it.
+
+  Exit codes: 0 = no findings, 2 = findings, 1 = bad arguments.
+
+.EXAMPLE
+  pwsh -File scan.ps1 -Path C:\proj\code\UI
+  pwsh -File scan.ps1 -Path . -Json > findings.json
+  pwsh -File scan.ps1 -Path . -MinSeverity warn
+#>
+[CmdletBinding()]
+param(
+    [string[]] $Path = @('.'),
+    [switch] $Json,
+    [ValidateSet('info', 'warn', 'error')] [string] $MinSeverity = 'info',
+    [string[]] $Ignore = @()
+)
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+# --------------------------------------------------------------------------------------------
+# Engine facts (verified against Sandbox.Engine/Systems/UI: Styles.Set.cs, BaseStyles*.cs,
+# StyleParser.cs, Length.cs, Easing.cs). Unknown property => StyleParser throws
+# "Unknown Property" => the WHOLE rule block is skipped with "Skipping malformed rule".
+# --------------------------------------------------------------------------------------------
+$KnownProperties = @'
+align-content align-items align-self animation animation-delay animation-direction animation-duration
+animation-fill-mode animation-iteration-count animation-name animation-play-state animation-timing-function
+aspect-ratio backdrop-filter backdrop-filter-blur backdrop-filter-brightness backdrop-filter-contrast
+backdrop-filter-hue-rotate backdrop-filter-invert backdrop-filter-saturate backdrop-filter-sepia background
+background-angle background-blend-mode background-clip background-color background-image background-image-tint
+background-playback-state background-position background-position-x background-position-y background-repeat
+background-size background-size-x background-size-y background-tint border border-bottom border-bottom-color
+border-bottom-left-radius border-bottom-right-radius border-bottom-width border-color border-image
+border-image-fill border-image-repeat border-image-tint border-image-width-bottom border-image-width-left
+border-image-width-right border-image-width-top border-left border-left-color border-left-width border-radius
+border-right border-right-color border-right-width border-shape border-style border-top border-top-color
+border-top-left-radius border-top-right-radius border-top-width border-width bottom box-shadow caret-color color
+column-gap content cursor display filter filter-blur filter-border-color filter-border-width filter-brightness
+filter-contrast filter-drop-shadow filter-hue-rotate filter-invert filter-saturate filter-sepia filter-tint flex
+flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap font font-color font-family
+font-optical-sizing font-size font-smooth font-style font-variant-numeric font-variation-settings font-weight gap
+grid-area grid-auto-columns grid-auto-flow grid-auto-rows grid-column grid-column-end grid-column-start grid-row
+grid-row-end grid-row-start grid-template grid-template-columns grid-template-rows height image-rendering inset
+inset-block inset-block-end inset-block-start inset-inline inset-inline-end inset-inline-start isolation
+justify-content justify-items justify-self left letter-spacing line-height margin margin-block margin-block-end
+margin-block-start margin-bottom margin-inline margin-inline-end margin-inline-start margin-left margin-right
+margin-top mask mask-angle mask-image mask-mode mask-position mask-position-x mask-position-y mask-repeat
+mask-scope mask-size mask-size-x mask-size-y max-height max-width min-height min-width mix-blend-mode object-fit
+opacity order outline outline-color outline-offset outline-width overflow overflow-x overflow-y
+overscroll-behavior overscroll-behavior-x overscroll-behavior-y padding padding-block padding-block-end
+padding-block-start padding-bottom padding-inline padding-inline-end padding-inline-start padding-left
+padding-right padding-top perspective-origin perspective-origin-x perspective-origin-y place-items place-self
+pointer-events position right row-gap scrollbar-color scrollbar-gutter scrollbar-thumb-color
+scrollbar-track-color scrollbar-width sound-in sound-out text-align text-background-angle text-decoration
+text-decoration-color text-decoration-line text-decoration-skip-ink text-decoration-style
+text-decoration-thickness text-filter text-line-through-offset text-overflow text-overline-offset text-shadow
+text-stroke text-stroke-color text-stroke-width text-transform text-underline-offset top transform
+transform-origin transform-origin-x transform-origin-y transition transition-delay transition-duration
+transition-property transition-timing-function white-space width word-break word-spacing z-index
+'@ -split '\s+' | Where-Object { $_ }
+$Known = @{}; foreach ($p in $KnownProperties) { $Known[$p] = $true }
+
+# Common web properties people reach for that s&box does not have, with the replacement.
+$WebOnly = @{
+    'visibility'            = 'use display: none, or opacity: 0 + pointer-events: none'
+    'text-wrap'             = 'no balance/pretty in s&box; rewrite copy or set a max-width so lines come out even'
+    'box-sizing'            = 's&box layout is border-box already; delete it'
+    'user-select'           = 'not supported; delete it'
+    'will-change'           = 'not supported; delete it'
+    'vertical-align'        = 'use align-items / align-self on the flex parent'
+    'font-feature-settings' = 'use font-variant-numeric: tabular-nums (the only supported variant)'
+    'hyphens'               = 'not supported; widen the measure or edit copy'
+    'text-indent'           = 'use padding-left on the label'
+    'list-style'            = 'not supported; draw markers with a child panel'
+    'grid-gap'              = 'use gap'
+    'backface-visibility'   = 'not supported'
+    'clip-path'             = 'not supported; use mask-image or border-radius'
+    'outline-style'         = 'only outline / outline-color / outline-width / outline-offset exist'
+    'animation-composition' = 'not supported'
+    'accent-color'          = 'not supported; style the control panels directly'
+    'appearance'            = 'not supported; delete it'
+    'resize'                = 'not supported'
+    'touch-action'          = 'not supported'
+    'scroll-behavior'       = 'not supported'
+    'transform-style'       = 'not supported'
+    'perspective'           = 'only perspective-origin exists; put perspective() inside transform'
+}
+
+$EngineFonts = @('roboto', 'roboto condensed', 'roboto mono', 'poppins', 'inter',
+    'material icons', 'material icons outlined', 'material icons round', 'material icons sharp',
+    'material icons two tone', 'material symbols outlined', 'material symbols rounded',
+    'material symbols sharp', 'twemoji mozilla')
+$DefaultTrio = @('roboto', 'poppins', 'inter')
+$OtherOverused = @('fraunces', 'geist', 'plus jakarta sans', 'space grotesk', 'montserrat', 'open sans', 'lato', 'nunito')
+
+$Buzzwords = 'streamline|empower|supercharge|world-class|enterprise-grade|next-generation|next-gen|cutting-edge|revolutionary|game-changing|seamless(ly)?|unleash|elevate your|unlock your|leverage|synergy|best-in-class|state-of-the-art|blazing(ly)? fast|effortless(ly)?|immersive experience'
+
+$Named = @{
+    'white' = @(255, 255, 255); 'black' = @(0, 0, 0); 'red' = @(255, 0, 0); 'green' = @(0, 128, 0)
+    'lime' = @(0, 255, 0); 'blue' = @(0, 0, 255); 'yellow' = @(255, 255, 0); 'cyan' = @(0, 255, 255)
+    'aqua' = @(0, 255, 255); 'magenta' = @(255, 0, 255); 'fuchsia' = @(255, 0, 255); 'purple' = @(128, 0, 128)
+    'violet' = @(238, 130, 238); 'orange' = @(255, 165, 0); 'gray' = @(128, 128, 128); 'grey' = @(128, 128, 128)
+    'pink' = @(255, 192, 203); 'indigo' = @(75, 0, 130); 'teal' = @(0, 128, 128); 'navy' = @(0, 0, 128)
+}
+
+$SevRank = @{ 'info' = 0; 'warn' = 1; 'error' = 2 }
+$Findings = New-Object System.Collections.Generic.List[object]
+
+function Add-Finding($file, $line, $rule, $sev, $msg, $snippet) {
+    if ($Ignore -contains $rule) { return }
+    if ($SevRank[$sev] -lt $SevRank[$MinSeverity]) { return }
+    $Findings.Add([pscustomobject]@{
+            file = $file; line = $line; rule = $rule; severity = $sev; message = $msg
+            snippet = if ($snippet) { ($snippet -replace '\s+', ' ').Trim() } else { '' }
+        })
+}
+
+# ---------------------------------------------------------------- colour helpers
+function Get-Rgb([string] $c) {
+    if (-not $c) { return $null }
+    $c = $c.Trim().ToLowerInvariant()
+    if ($c -match '^#([0-9a-f]{3,8})$') {
+        $h = $Matches[1]
+        if ($h.Length -eq 3 -or $h.Length -eq 4) { $h = ($h.ToCharArray() | ForEach-Object { "$_$_" }) -join '' }
+        if ($h.Length -lt 6) { return $null }
+        return @([Convert]::ToInt32($h.Substring(0, 2), 16), [Convert]::ToInt32($h.Substring(2, 2), 16), [Convert]::ToInt32($h.Substring(4, 2), 16))
+    }
+    if ($c -match '^rgba?\(\s*([0-9.]+)\s*[, ]\s*([0-9.]+)\s*[, ]\s*([0-9.]+)') {
+        return @([double]$Matches[1], [double]$Matches[2], [double]$Matches[3])
+    }
+    if ($c -match '^rgba?\(\s*([#a-z0-9]+)\s*,') { return Get-Rgb $Matches[1] }   # rgba( white, 0.5 ) / rgba( #333, 0.2 )
+    if ($Named.ContainsKey($c)) { return $Named[$c] }
+    return $null
+}
+
+function Get-Hsl($rgb) {
+    $r = $rgb[0] / 255.0; $g = $rgb[1] / 255.0; $b = $rgb[2] / 255.0
+    $max = [Math]::Max($r, [Math]::Max($g, $b)); $min = [Math]::Min($r, [Math]::Min($g, $b))
+    $l = ($max + $min) / 2; $d = $max - $min
+    if ($d -lt 1e-6) { return @(0, 0, $l) }
+    $s = if ($l -gt 0.5) { $d / (2 - $max - $min) } else { $d / ($max + $min) }
+    if ($max -eq $r) { $h = (($g - $b) / $d) % 6 } elseif ($max -eq $g) { $h = ($b - $r) / $d + 2 } else { $h = ($r - $g) / $d + 4 }
+    $h = $h * 60; if ($h -lt 0) { $h += 360 }
+    return @($h, $s, $l)
+}
+
+$ColorRx = '#[0-9a-fA-F]{3,8}\b|rgba?\([^()]*\)|\b(white|black|red|green|lime|blue|yellow|cyan|aqua|magenta|fuchsia|purple|violet|orange|gray|grey|pink|indigo|teal|navy)\b'
+
+function Get-Colors([string] $v) {
+    $out = @()
+    foreach ($m in [regex]::Matches($v, $ColorRx)) { $rgb = Get-Rgb $m.Value; if ($rgb) { $out += , $rgb } }
+    return , $out
+}
+
+function Test-Chromatic($rgb) { $hsl = Get-Hsl $rgb; return ($hsl[1] -gt 0.35 -and $hsl[2] -gt 0.15 -and $hsl[2] -lt 0.9) }
+function Test-AiHue($rgb) {
+    $hsl = Get-Hsl $rgb
+    if ($hsl[1] -lt 0.4 -or $hsl[2] -lt 0.2 -or $hsl[2] -gt 0.85) { return $false }
+    return (($hsl[0] -ge 250 -and $hsl[0] -le 300) -or ($hsl[0] -ge 175 -and $hsl[0] -le 200))
+}
+
+function Split-TopLevel([string] $v, [char] $sep) {
+    $parts = @(); $depth = 0; $cur = ''
+    foreach ($ch in $v.ToCharArray()) {
+        if ($ch -eq '(') { $depth++ } elseif ($ch -eq ')') { $depth-- }
+        if ($ch -eq $sep -and $depth -eq 0) { $parts += $cur; $cur = '' } else { $cur += $ch }
+    }
+    $parts += $cur
+    return , $parts
+}
+
+function Get-Px([string] $tok) {
+    if ($tok -match '^(-?[0-9]*\.?[0-9]+)(px)?$') { return [double]$Matches[1] }
+    return $null
+}
+
+# ---------------------------------------------------------------- SCSS parsing
+function Remove-Comments([string] $text) {
+    # Keep newlines so line numbers survive.
+    $text = [regex]::Replace($text, '/\*[\s\S]*?\*/', { param($m) ($m.Value -replace '[^\n]', '') })
+    $text = [regex]::Replace($text, '(?m)(?<!:)//.*$', '')
+    return $text
+}
+
+function Read-ScssBlocks([string] $text) {
+    $blocks = New-Object System.Collections.Generic.List[object]
+    $top = [pscustomobject]@{ selector = '<top>'; line = 1; decls = (New-Object System.Collections.Generic.List[object]); parent = $null }
+    $stack = New-Object System.Collections.Generic.Stack[object]
+    $stack.Push($top)
+    $buf = New-Object System.Text.StringBuilder
+    $line = 1; $bufLine = 1; $paren = 0; $started = $false
+    foreach ($ch in $text.ToCharArray()) {
+        if ($ch -eq "`n") { $line++ }
+        if (-not $started -and -not [char]::IsWhiteSpace($ch) -and $ch -ne '{' -and $ch -ne '}' -and $ch -ne ';') { $bufLine = $line; $started = $true }
+        if ($ch -eq '{' -or $ch -eq '}' -or ($ch -eq ';' -and $paren -le 0)) { $started = $false }
+        if ($ch -eq '(') { $paren++ } elseif ($ch -eq ')') { $paren-- }
+        if ($paren -gt 0) { [void]$buf.Append($ch); continue }
+        if ($ch -eq '{') {
+            $sel = $buf.ToString().Trim(); [void]$buf.Clear()
+            $b = [pscustomobject]@{ selector = $sel; line = $bufLine; decls = (New-Object System.Collections.Generic.List[object]); parent = $stack.Peek() }
+            $stack.Push($b); $blocks.Add($b); continue
+        }
+        if ($ch -eq ';' -or $ch -eq '}') {
+            $d = $buf.ToString().Trim(); [void]$buf.Clear()
+            if ($d) { $stack.Peek().decls.Add([pscustomobject]@{ text = $d; line = $bufLine }) }
+            if ($ch -eq '}' -and $stack.Count -gt 1) { [void]$stack.Pop() }
+            continue
+        }
+        [void]$buf.Append($ch)
+    }
+    return @{ top = $top; blocks = $blocks }
+}
+
+function Resolve-Vars([string] $v, $vars) {
+    for ($i = 0; $i -lt 4 -and $v -match '\$[\w-]+'; $i++) {
+        $v = [regex]::Replace($v, '\$[\w-]+', { param($m) if ($vars.ContainsKey($m.Value)) { $vars[$m.Value] } else { $m.Value } })
+    }
+    return $v
+}
+
+# Project-wide tallies
+$Proj = @{
+    fonts = @{}; colors = @{}; spacing = @{}; spacingCount = 0; hasPointerAll = $false
+    scssFiles = 0; razorFiles = 0; csFiles = 0; vars = @{}; literalColorDecls = 0; varColorDecls = 0
+    fontSizes = @{}; onclickFiles = @(); intro = $false; weakEase = 0; weakEaseAt = $null
+}
+
+function Test-ScssFile([string] $file, [string] $rel) {
+    $raw = [IO.File]::ReadAllText($file)
+    $text = Remove-Comments $raw
+    $parsed = Read-ScssBlocks $text
+    $vars = @{}
+
+    # top-level statements: $vars and at-rules
+    foreach ($d in $parsed.top.decls) {
+        if ($d.text -match '^(\$[\w-]+)\s*:\s*(.+?)(\s*!default)?$') { $vars[$Matches[1]] = $Matches[2]; $Proj.vars[$Matches[1]] = $Matches[2] }
+    }
+    foreach ($b in $parsed.blocks) {
+        foreach ($d in $b.decls) {
+            if ($d.text -match '^(\$[\w-]+)\s*:\s*(.+?)(\s*!default)?$') { $vars[$Matches[1]] = $Matches[2] }
+        }
+    }
+    # at-rules the s&box parser rejects ("Unknown rule" => block skipped)
+    foreach ($m in [regex]::Matches($text, '(?m)^\s*(@[a-z-]+)')) {
+        $at = $m.Groups[1].Value
+        if (@('@import', '@mixin', '@include', '@keyframes') -notcontains $at) {
+            $ln = ($text.Substring(0, $m.Index) -split "`n").Count
+            Add-Finding $rel $ln 'unsupported-at-rule' 'error' "$at is not supported by the s&box style parser; the whole construct is skipped ('Unknown rule'). No @media/@supports/@font-face/@use/@each/@if/@function. Use a class toggled from C# (SetClass) instead of @media; drop fonts into the project and reference them by family name." $at
+        }
+    }
+
+    foreach ($b in $parsed.blocks) {
+        $sel = $b.selector
+        if ($sel -match '^@keyframes|^@mixin') { continue }
+        $props = @{}
+        foreach ($d in $b.decls) {
+            $t = $d.text
+            if ($t -match '^\$' -or $t -match '^@include' -or $t -match '^@') { continue }
+            $idx = $t.IndexOf(':'); if ($idx -lt 1) { continue }
+            $name = $t.Substring(0, $idx).Trim().ToLowerInvariant()
+            $value = $t.Substring($idx + 1).Trim()
+            if ($name -notmatch '^-?[a-z][a-z-]*$') { continue }
+            $rv = Resolve-Vars $value $vars
+            $props[$name] = [pscustomobject]@{ value = $value; resolved = $rv; line = $d.line }
+
+            # ---- engine compatibility
+            if ($name.StartsWith('--')) {
+                Add-Finding $rel $d.line 'css-custom-property' 'error' "CSS custom properties are not supported; this throws 'Unknown Property' and drops the whole rule '$sel'. Use an SCSS `$variable." $t
+                continue
+            }
+            if (-not $Known.ContainsKey($name)) {
+                $hint = if ($WebOnly.ContainsKey($name)) { $WebOnly[$name] } else { 'check the property list in reference/sbox-scss.md' }
+                Add-Finding $rel $d.line 'unsupported-property' 'error' "'$name' is not an s&box style property. StyleParser throws 'Unknown Property' and the ENTIRE rule '$sel' is skipped (every other declaration in it is lost). Fix: $hint." $t
+            }
+            if ($value -match 'var\(\s*--') {
+                Add-Finding $rel $d.line 'css-var' 'error' "var(--x) is not supported; the declaration fails and the rule '$sel' is dropped. Use an SCSS `$variable." $t
+            }
+            if ($value -match '!important') {
+                Add-Finding $rel $d.line 'important' 'warn' "!important has no meaning in s&box. Lengths ignore it; colours and keywords can fail to parse and drop the rule. Fix the specificity instead." $t
+            }
+            if ($rv -match '(?<![\w#-])(-?[0-9]*\.?[0-9]+)(ch|ex|pt|pc|cm|mm|in|q|lh|rlh|cqw|cqh|cqi|cqb|fr)\b' -and $name -notmatch '^grid-template|^grid-auto|^grid$|^grid-area') {
+                Add-Finding $rel $d.line 'unsupported-unit' 'error' "Unit '$($Matches[2])' is not understood by s&box Length parsing (px % em rem vw vh vmin vmax only, plus calc/min/max/clamp). The value parses to null. For a reading measure use em or px, e.g. max-width: 34em." $t
+            }
+            if ($name -match '^(overflow|overflow-x|overflow-y)$' -and $value -eq 'auto') {
+                Add-Finding $rel $d.line 'overflow-auto' 'info' "overflow: auto maps to scroll in s&box (there is no scroll-only-when-needed mode). Fine for scroll regions; wrong if you meant visible." $t
+            }
+
+            # ---- tallies
+            if ($name -eq 'pointer-events' -and $value -match '\ball\b') { $Proj.hasPointerAll = $true }
+            if ($sel -match ':intro|:outro') { $Proj.intro = $true }
+            if ($name -eq 'font-family' -or $name -eq 'font') {
+                if ($name -eq 'font-family') {
+                    # s&box uses only the first family (SetFontFamily); later ones are dead.
+                    $fn = ($rv -split ',')[0].Trim().Trim('"', "'").ToLowerInvariant()
+                    if ($fn -and $fn -notmatch '^(inherit|initial|unset)$') { if (-not $Proj.fonts.ContainsKey($fn)) { $Proj.fonts[$fn] = @() }; $Proj.fonts[$fn] += "${rel}:$($d.line)" }
+                    if ($rv -match ',') { Add-Finding $rel $d.line 'font-stack' 'info' "s&box reads only the first family in a font-family list; the fallbacks after the comma never apply." $t }
+                }
+            }
+            if ($name -match 'color$|^background$|^border(-\w+)?$|shadow') {
+                $isLiteral = $value -match $ColorRx -and $value -notmatch '^\$'
+                if ($isLiteral -and $value -notmatch 'gradient') { $Proj.literalColorDecls++ }
+                elseif ($value -match '^\$') { $Proj.varColorDecls++ }
+                foreach ($m in [regex]::Matches($value, '#[0-9a-fA-F]{3,8}\b')) { $k = $m.Value.ToLowerInvariant(); $Proj.colors[$k] = 1 + $(if ($Proj.colors.ContainsKey($k)) { $Proj.colors[$k] } else { 0 }) }
+            }
+            if ($name -match '^(padding|margin|gap|row-gap|column-gap)(-\w+)?$') {
+                foreach ($tok in ($rv -split '\s+')) { if ($tok -match '^[0-9.]+(px|em|rem)?$' -and $tok -notmatch '^0(px)?$') { $Proj.spacingCount++; $Proj.spacing[$tok] = 1 + $(if ($Proj.spacing.ContainsKey($tok)) { $Proj.spacing[$tok] } else { 0 }) } }
+            }
+            if ($name -eq 'font-size' -and $rv -match '^([0-9.]+)px$') { $Proj.fontSizes[[double]$Matches[1]] = $true }
+
+            # ---- slop & quality per declaration
+            if ($name -match '^(color|font-color)$' -and $rv -match '(linear|radial|conic)-gradient') {
+                Add-Finding $rel $d.line 'gradient-text' 'warn' "Gradient text (s&box paints gradients on text through color: linear-gradient). Decorative, a top AI tell on headings and numbers. Use a solid colour; get emphasis from weight or size." $t
+                if (@((Get-Colors $rv) | Where-Object { Test-AiHue $_ }).Count -gt 0) {
+                    Add-Finding $rel $d.line 'ai-color-palette' 'warn' "Purple/violet or cyan gradient: the most recognisable generated-UI palette. Pick hues from the game's own world." $t
+                }
+            }
+            if ($name -match '^background(-image)?$' -and $rv -match 'gradient\(') {
+                $cols = Get-Colors $rv
+                $ai = @($cols | Where-Object { Test-AiHue $_ })
+                if ($ai.Count -gt 0) {
+                    Add-Finding $rel $d.line 'ai-color-palette' 'warn' "Purple/violet or cyan gradient: the most recognisable generated-UI palette. Pick hues from the game's own world (its art, faction colours, materials)." $t
+                }
+                if ($rv -match 'radial-gradient' -and $rv -match 'transparent|rgba\([^)]*,\s*0(\.0+)?\s*\)' -and (@($cols | Where-Object { Test-Chromatic $_ }).Count -gt 0)) {
+                    Add-Finding $rel $d.line 'radial-halo' 'warn' "Chromatic radial gradient fading to transparent: a decorative glow/spotlight behind content. Ground the surface with a solid or subtly shifted colour, or light it with a real material/texture." $t
+                }
+                if ($rv -match 'repeating-(linear|radial)-gradient') {
+                    Add-Finding $rel $d.line 'repeating-stripes-gradient' 'warn' "Repeating-gradient stripes as surface decoration are a generated-UI signature. Use an authored texture (background-image: url(...)) or a plain surface." $t
+                }
+            }
+            if ($name -match '^(box-shadow|text-shadow)$' -and $rv -ne 'none') {
+                foreach ($sh in (Split-TopLevel $rv ',')) {
+                    $s = $sh -replace '\binset\b', ''
+                    $col = [regex]::Match($s, $ColorRx)
+                    $rgb = if ($col.Success) { Get-Rgb $col.Value } else { $null }
+                    $nums = @(([regex]::Replace($s, $ColorRx, '')).Trim() -split '\s+' | ForEach-Object { Get-Px $_ } | Where-Object { $_ -ne $null })
+                    if ($nums.Count -lt 2) { continue }
+                    $x = $nums[0]; $y = $nums[1]; $blur = if ($nums.Count -ge 3) { $nums[2] } else { 0 }
+                    if ($x -eq 0 -and $y -eq 0 -and $blur -gt 2 -and $rgb -and (Test-Chromatic $rgb)) {
+                        Add-Finding $rel $d.line 'dark-glow' 'warn' "Zero-offset coloured glow ($name). The default 'cool' look of generated UI. Use neutral elevation (offset + soft blur, dark colour) or no shadow; reserve glow for a diegetic light source." $t
+                        break
+                    }
+                    elseif (([Math]::Abs($x) -ge 4 -or [Math]::Abs($y) -ge 4) -and $blur -eq 0 -and $name -eq 'box-shadow' -and $sh -notmatch 'inset') {
+                        Add-Finding $rel $d.line 'hard-offset-shadow' 'info' "Hard offset shadow (no blur, >=4px offset). Fine in a world that is deliberately neobrutalist / comic / print; a costume anywhere else. Confirm it belongs to the game's art direction." $t
+                    }
+                    if ($name -eq 'text-shadow' -and $blur -eq 0 -and $x -eq 0 -and $y -eq 0) { }
+                }
+            }
+            if ($name -match 'transition|animation' -and $rv -match '\bbounce-(in|out|in-out)\b|\belastic\b') {
+                Add-Finding $rel $d.line 'bounce-easing' 'warn' "Bounce easing (s&box ships bounce-in/out as named easings). Reads dated and toy-like. Use a strong ease-out curve: cubic-bezier(0.16, 1, 0.3, 1) (expo-out) or cubic-bezier(0.25, 1, 0.5, 1) (quart-out)." $t
+            }
+            if ($rv -match 'cubic-bezier\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)') {
+                $y1 = [double]$Matches[2]; $y2 = [double]$Matches[4]
+                if ($y1 -gt 1.05 -or $y2 -gt 1.05 -or $y1 -lt -0.05 -or $y2 -lt -0.05) {
+                    Add-Finding $rel $d.line 'bounce-easing' 'info' "Overshooting cubic-bezier (y outside 0..1) = elastic/back easing. Acceptable for a single deliberate 'pop' (pickup, level-up); slop when it is the house curve." $t
+                }
+            }
+            if ($name -match '^(transition|transition-timing-function|animation|animation-timing-function)$' -and $rv -match '(^|[\s,])ease-out\b' -and $rv -notmatch 'cubic-bezier') {
+                $Proj.weakEase++; if (-not $Proj.weakEaseAt) { $Proj.weakEaseAt = "${rel}:$($d.line)" }
+            }
+            if ($name -eq 'transition' -and $rv -match '(^|,|\s)all\b') {
+                Add-Finding $rel $d.line 'transition-all' 'info' "transition: all interpolates every changed property, layout included (width/height/padding/margins force relayout each frame). Name the properties: opacity, transform, background-color." $t
+            }
+            if (($name -eq 'animation' -or $name -eq 'animation-iteration-count') -and $rv -match '\binfinite\b') {
+                Add-Finding $rel $d.line 'perpetual-animation' 'info' "Infinite animation. Pulsing dots, shimmering borders and marquees simulate liveness. Keep infinite motion only for genuinely live state (recording, objective under attack) and give players a reduced-motion option (a root class from a game setting)." $t
+            }
+            if ($name -match '^backdrop-filter' -and $rv -match 'blur') {
+                Add-Finding $rel $d.line 'backdrop-blur' 'info' "backdrop-filter blur needs a frame grab of what is behind the panel (see ui_batch_stats FrameGrabs) and is the 'glassmorphism' default. Use it where frosted glass is the point (a pause menu over gameplay), not on every card." $t
+            }
+            if ($name -eq 'line-height' -and $rv -match '^([0-9.]+)$' -and [double]$Matches[1] -lt 1.15 -and [double]$Matches[1] -gt 0) {
+                Add-Finding $rel $d.line 'tight-leading' 'info' "line-height $rv. Below ~1.2 multi-line text collides (fine for a single-line number or title). Body/description text wants 1.3-1.5." $t
+            }
+            if ($name -eq 'font-size' -and $rv -match '^([0-9.]+)px$') {
+                $px = [double]$Matches[1]
+                if ($px -lt 12) {
+                    Add-Finding $rel $d.line 'tiny-text' 'warn' "font-size ${px}px. ScreenPanel lays out on a 1080px-tall canvas, so at 720p this draws at $([Math]::Round($px*0.667,1)) physical px. Floor: 14px for any text, 16-18px for anything read during play, larger for Steam Deck/TV distance." $t
+                }
+                elseif ($px -lt 14) {
+                    Add-Finding $rel $d.line 'undersized-text' 'info' "font-size ${px}px (= $([Math]::Round($px*0.667,1))px at 720p). OK for a short non-essential tag; too small for anything the player must read mid-game." $t
+                }
+            }
+            if ($name -eq 'letter-spacing') {
+                if ($rv -match '^(-[0-9.]+)em$' -and [double]$Matches[1] -lt -0.04) {
+                    Add-Finding $rel $d.line 'extreme-negative-tracking' 'warn' "letter-spacing $rv crushes glyphs. Floor is about -0.04em, only on large display type." $t
+                }
+            }
+            if ($name -eq 'border-radius' -and $rv -match '^([0-9.]+)px$' -and [double]$Matches[1] -ge 9999) { }
+        }
+
+        # ---- block-level rules
+        $sides = @('border-left', 'border-right', 'border-top', 'border-bottom')
+        $oneSide = @()
+        foreach ($sd in $sides) {
+            $w = $null
+            if ($props.ContainsKey("$sd-width")) { $w = Get-Px ($props["$sd-width"].resolved -split '\s+')[0] }
+            elseif ($props.ContainsKey($sd)) { $first = ($props[$sd].resolved -split '\s+')[0]; $w = Get-Px $first }
+            if ($w -and $w -ge 2) { $oneSide += $sd }
+        }
+        $hasFull = $props.ContainsKey('border') -or $props.ContainsKey('border-width')
+        if ($oneSide.Count -eq 1 -and -not $hasFull -and ($oneSide[0] -eq 'border-left' -or $oneSide[0] -eq 'border-right')) {
+            $sd = $oneSide[0]; $ln = if ($props.ContainsKey($sd)) { $props[$sd].line } else { $props["$sd-width"].line }
+            $rounded = $props.ContainsKey('border-radius') -and $props['border-radius'].resolved -notmatch '^0(px)?$'
+            $sev = if ($rounded) { 'warn' } else { 'info' }
+            Add-Finding $rel $ln 'side-tab' $sev "Accent bar down one side ($sd)$(if ($rounded) {' of a rounded box'}). The universal generated 'callout/active row' look. Use a full border, a background tint, or a leading icon/label." $sel
+        }
+        if ($props.ContainsKey('box-shadow') -and ($props.ContainsKey('border') -or $props.ContainsKey('border-width'))) {
+            $bw = if ($props.ContainsKey('border')) { $props['border'].resolved } else { $props['border-width'].resolved }
+            $shNums = @(([regex]::Replace($props['box-shadow'].resolved, $ColorRx, '')).Trim() -split '\s+' | ForEach-Object { Get-Px $_ } | Where-Object { $_ -ne $null })
+            if ($bw -match '^1px' -and $shNums.Count -ge 3 -and $shNums[2] -ge 24) {
+                Add-Finding $rel $props['box-shadow'].line 'thin-border-wide-shadow' 'info' "Hairline border plus wide diffuse shadow. On one floating panel it earns both; on every card it is a default nobody chose. Commit to a defined edge or a soft elevation." $sel
+            }
+        }
+        $kicker = $false
+        if ($props.ContainsKey('letter-spacing') -and $props.ContainsKey('text-transform') -and $props['text-transform'].resolved -eq 'uppercase') {
+            $ls = $props['letter-spacing'].resolved; $fs = if ($props.ContainsKey('font-size')) { Get-Px $props['font-size'].resolved } else { $null }
+            $wide = ($ls -match '^([0-9.]+)em$' -and [double]$Matches[1] -ge 0.1) -or ($ls -match '^([0-9.]+)px$' -and [double]$Matches[1] -ge 2)
+            if ($wide -and $fs -and $fs -le 15) {
+                $kicker = $true
+                Add-Finding $rel $props['letter-spacing'].line 'kicker-label' 'warn' "Tiny tracked uppercase label ('$sel'). If it sits directly above a heading it is the eyebrow/kicker tell, banned outright: delete it and let the heading carry the weight. Legit as a HUD stat caption next to its value." $sel
+            }
+        }
+        if (-not $kicker -and $sel -match '\.(eyebrow|kicker|overline|pretitle|pre-title)\b') {
+            Add-Finding $rel $b.line 'kicker-label' 'warn' "Selector named like an eyebrow/kicker. A label above a heading is the eyebrow tell: delete it and let the heading speak." $sel
+        }
+        if ($props.ContainsKey('letter-spacing') -and -not ($props.ContainsKey('text-transform') -and $props['text-transform'].resolved -eq 'uppercase')) {
+            $ls = $props['letter-spacing'].resolved
+            if (($ls -match '^([0-9.]+)em$' -and [double]$Matches[1] -gt 0.05)) {
+                Add-Finding $rel $props['letter-spacing'].line 'wide-tracking' 'info' "letter-spacing $ls on mixed-case text slows reading. Reserve wide tracking for short uppercase labels." $sel
+            }
+        }
+        # nested-card heuristic: ".card .card" in one selector, or a card-ish block nested in a card-ish block
+        $cardRx = '\.(card|tile)s?\b'
+        $nestedInCard = $false
+        if ($sel -match $cardRx) { $anc = $b.parent; while ($anc) { if ($anc.selector -match $cardRx) { $nestedInCard = $true; break }; $anc = $anc.parent } }
+        if ($nestedInCard -or $sel -match '\.(card|tile)\b[^,{]*\s+[>]?\s*\.(card|tile)\b') {
+            Add-Finding $rel $b.line 'nested-cards' 'info' "Card inside card ('$sel'). Nested containers stack visual noise; flatten with spacing, type and dividers." $sel
+        }
+        if ($sel -match ':hover' -and $props.Count -gt 0) {
+            # tallied at project level against pointer-events
+        }
+    }
+}
+
+# ---------------------------------------------------------------- C# helpers
+function Get-MethodBody([string] $text, [string] $pattern) {
+    $bodies = @()
+    foreach ($m in [regex]::Matches($text, $pattern)) {
+        # Block bodies only: the next non-whitespace character must be '{' (expression bodies are handled separately).
+        $i = $m.Index + $m.Length
+        while ($i -lt $text.Length -and [char]::IsWhiteSpace($text[$i])) { $i++ }
+        if ($i -ge $text.Length -or $text[$i] -ne '{') { continue }
+        $depth = 0; $j = $i
+        for (; $j -lt $text.Length; $j++) {
+            if ($text[$j] -eq '{') { $depth++ } elseif ($text[$j] -eq '}') { $depth--; if ($depth -eq 0) { break } }
+        }
+        $bodies += [pscustomobject]@{ body = $text.Substring($i, [Math]::Max(0, $j - $i + 1)); index = $m.Index }
+    }
+    return , $bodies
+}
+function Get-LineAt([string] $text, [int] $idx) { return ($text.Substring(0, [Math]::Min($idx, $text.Length)) -split "`n").Count }
+
+function Get-PerFrameToken([string] $expr) {
+    # Unquantised clocks / randomness. (int)Time.Now, Time.Now.FloorToInt() / CeilToInt() tick at most once a second: fine.
+    $e = [regex]::Replace($expr, '\(\s*int\s*\)\s*\(?\s*(Real)?Time\.Now|(Real)?Time\.Now\s*\.\s*(Ceil|Floor|Round)ToInt\s*\(\s*\)|Math\w*\.(Floor|Ceiling|Round)\s*\(\s*(Real)?Time\.Now[^)]*\)', 'Q')
+    $m = [regex]::Match($e, '\b(RealTime\.Now|Time\.Now|Time\.Delta|RealTime\.Delta|DateTime\.Now|Random\.|Game\.Random|Guid\.NewGuid)')
+    if ($m.Success) { return $m.Groups[1].Value } else { return $null }
+}
+
+function Test-CSharp([string] $text, [string] $rel, [int] $lineOffset = 0) {
+    $text = [regex]::Replace($text, '/\*[\s\S]*?\*/', { param($m) ($m.Value -replace '[^\n]', '') })
+    $text = [regex]::Replace($text, '(?m)//.*$', '')
+    $text = [regex]::Replace($text, '@\*[\s\S]*?\*@', { param($m) ($m.Value -replace '[^\n]', '') })
+    foreach ($mb in (Get-MethodBody $text 'override\s+int\s+BuildHash\s*\(\s*\)')) {
+        $tok = Get-PerFrameToken $mb.body
+        if ($tok) {
+            Add-Finding $rel ((Get-LineAt $text $mb.index) + $lineOffset) 'buildhash-every-frame' 'warn' "BuildHash includes $tok, which changes every frame, so the Razor tree rebuilds every frame. Hash what is displayed, or a quantised clock ((int)Time.Now / Time.Now.FloorToInt() for once a second)." 'BuildHash'
+        }
+    }
+    foreach ($m in [regex]::Matches($text, 'override\s+int\s+BuildHash\s*\(\s*\)\s*=>([^;]+);')) {
+        $tok = Get-PerFrameToken $m.Groups[1].Value
+        if ($tok) {
+            Add-Finding $rel ((Get-LineAt $text $m.Index) + $lineOffset) 'buildhash-every-frame' 'warn' "BuildHash includes $tok, which changes every frame, so the Razor tree rebuilds every frame. Hash what is displayed, or a quantised clock ((int)Time.Now / Time.Now.FloorToInt())." $m.Value
+        }
+    }
+    foreach ($mb in (Get-MethodBody $text 'override\s+void\s+(OnUpdate|Tick|OnFixedUpdate|OnPreRender)\s*\(\s*\)')) {
+        if ($mb.body -match '\bStateHasChanged\s*\(') {
+            Add-Finding $rel ((Get-LineAt $text $mb.index) + $lineOffset) 'statehaschanged-every-frame' 'warn' "StateHasChanged() called from a per-frame method: the Razor tree rebuilds every frame. Put the displayed values in BuildHash, or call StateHasChanged only when the value actually changes." 'StateHasChanged'
+        }
+        if ($mb.body -match '\bnew\s+List<|\.ToList\(\)|\.ToArray\(\)|string\.Format\(|\$"') {
+            Add-Finding $rel ((Get-LineAt $text $mb.index) + $lineOffset) 'per-frame-allocation' 'info' "Allocation in a per-frame UI method ($($Matches[0].Trim())). Garbage every frame shows up as GC hitches; cache, or only rebuild strings when the value changes." 'per-frame'
+        }
+    }
+}
+
+# ---------------------------------------------------------------- Razor
+function Test-RazorFile([string] $file, [string] $rel, $allScssText) {
+    $text = [IO.File]::ReadAllText($file)
+    $codeIdx = [regex]::Match($text, '(?m)^\s*@code\s*\{')
+    $markup = if ($codeIdx.Success) { $text.Substring(0, $codeIdx.Index) } else { $text }
+    $code = if ($codeIdx.Success) { $text.Substring($codeIdx.Index) } else { '' }
+
+    $partial = "$file.cs"
+    $partialText = if (Test-Path -LiteralPath $partial) { [IO.File]::ReadAllText($partial) } else { '' }
+    $allCode = $code + "`n" + $partialText
+    $codeLine = if ($codeIdx.Success) { (Get-LineAt $text $codeIdx.Index) - 1 } else { 0 }
+    Test-CSharp $code $rel $codeLine
+
+    $isPanelComponent = ($text -match '@inherits\s+PanelComponent') -or ($partialText -match ':\s*PanelComponent\b')
+    $dynamic = [regex]::Matches($markup, '@(?!using\b|inherits\b|namespace\b|attribute\b|implements\b|page\b|inject\b|code\b|ref\b|key\b|on\w+|bind)[A-Za-z_(]').Count
+    if ($isPanelComponent -and $dynamic -gt 0 -and $allCode -notmatch '\bBuildHash\b' -and $allCode -notmatch '\bStateHasChanged\b') {
+        Add-Finding $rel 1 'stale-razor-tree' 'warn' "PanelComponent renders $dynamic dynamic expression(s) but has no BuildHash override and never calls StateHasChanged. A PanelComponent's tree only rebuilds when BuildHash changes (or StateHasChanged / a bind fires), so health, ammo, timers and lists can freeze on their first value. Override BuildHash => HashCode.Combine(the values shown)." ''
+    }
+
+    $lines = $markup -split "`n"
+    $emojiRx = '\uD83C[\uDF00-\uDFFF]|\uD83D[\uDC00-\uDEFF]|\uD83E[\uDD00-\uDEFF]|[\u2600-\u27BF]'
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $l = $lines[$i]; $ln = $i + 1
+        if ($l -match $emojiRx) {
+            Add-Finding $rel $ln 'emoji-icon' 'warn' "Emoji in markup. Emoji standing in for icons is a placeholder tell and renders in Twemoji, off-style from your art. Use the icon font (<i>icon_name</i>, Material Symbols) or authored SVG/PNG icons in one consistent style." $l
+        }
+        if ($l -match '\bstyle\s*=\s*"([^"]*)"' -and $Matches[1] -notmatch '@' -and $Matches[1] -match ':') {
+            Add-Finding $rel $ln 'inline-style' 'info' "Static inline style attribute. Bypasses the stylesheet and its variables; move to the .razor.scss. (Dynamic inline styles like style=""width: @(Health)%"" are fine.)" $l
+        }
+        if ($l -match '<(img|image)\b[^>]*\bsrc\s*=\s*"\s*"') {
+            Add-Finding $rel $ln 'broken-image' 'error' "Image with empty src ships as an empty box." $l
+        }
+        foreach ($m in [regex]::Matches($l, '>([^<>@{}]{3,})<')) {
+            $t = $m.Groups[1].Value
+            if ($t -match "(?i)\b($Buzzwords)\b") { Add-Finding $rel $ln 'marketing-buzzword' 'warn' "Buzzword '$($Matches[1])' in UI copy. Say what the button or mode literally does, in the game's own language." $t }
+            if ($t -match '(?i)\btheat(er|re)\b') { Add-Finding $rel $ln 'theater-slop-phrase' 'warn' "'theater' framing is a generated-copy tic. Say plainly what it does." $t }
+            if ($t -match '(?i)lorem ipsum|placeholder|todo|tbd|sample text') { Add-Finding $rel $ln 'placeholder-copy' 'warn' "Placeholder copy shipped in UI." $t }
+            if ($t -match '^\s*0[1-9]\s*$|^\s*0[1-9]\s*[./—-]') { Add-Finding $rel $ln 'numbered-section-labels' 'info' "'01 / 02' numbering. Only keep it if the order is information the player needs (steps of a tutorial)." $t }
+        }
+    }
+    $emCount = ([regex]::Matches($markup, '—|&mdash;')).Count
+    if ($emCount -ge 6) { Add-Finding $rel 1 'em-dash-overuse' 'info' "$emCount em-dashes in UI copy: an AI cadence tell. Prefer commas, colons, periods." '' }
+
+    if ($markup -match '\b(onclick|@onclick|onmousedown|@onmousedown)\s*=') {
+        $Proj.onclickFiles += $rel
+        $sidecar = "$file.scss"
+        $sideText = if (Test-Path -LiteralPath $sidecar) { [IO.File]::ReadAllText($sidecar) } else { '' }
+        if ($sideText -notmatch 'pointer-events\s*:\s*all' -and -not $Proj.hasPointerAll) {
+            Add-Finding $rel 1 'no-pointer-events' 'error' "Has click handlers but no 'pointer-events: all' in its stylesheet or anywhere in the project. pointer-events defaults to none in s&box, so clicks and :hover never reach these panels and the cursor never frees. Add pointer-events: all on the interactive root (menus) or the specific buttons (HUD)." ''
+        }
+    }
+}
+
+# ---------------------------------------------------------------- run
+$files = @()
+foreach ($p in $Path) {
+    if (-not (Test-Path -LiteralPath $p)) { Write-Error "Path not found: $p"; exit 1 }
+    $item = Get-Item -LiteralPath $p
+    if ($item.PSIsContainer) {
+        $files += Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Include *.scss, *.razor, *.cs |
+            Where-Object { $_.FullName -notmatch '[\\/](obj|bin|\.git|\.vs|node_modules|\.sbox)[\\/]' }
+    }
+    else { $files += $item }
+}
+$root = (Resolve-Path -LiteralPath $Path[0]).Path
+if (-not (Test-Path -LiteralPath $root -PathType Container)) { $root = Split-Path $root -Parent }
+function Get-Rel($f) { $r = $f; if ($f.StartsWith($root)) { $r = $f.Substring($root.Length).TrimStart('\', '/') }; return $r }
+
+# SCSS first so project tallies (pointer-events, fonts) exist for the Razor pass.
+$scss = @($files | Where-Object { $_.Extension -eq '.scss' })
+$razor = @($files | Where-Object { $_.Extension -eq '.razor' })
+$cs = @($files | Where-Object { $_.Extension -eq '.cs' -and $_.Name -notmatch '\.razor\.cs$' })
+
+foreach ($f in $scss) { $Proj.scssFiles++; Test-ScssFile $f.FullName (Get-Rel $f.FullName) }
+foreach ($f in $razor) { $Proj.razorFiles++; Test-RazorFile $f.FullName (Get-Rel $f.FullName) $null }
+foreach ($f in $cs) {
+    $t = [IO.File]::ReadAllText($f.FullName)
+    if ($t -match ':\s*(Panel|PanelComponent|RootPanel|WorldPanel|Label|Button)\b|Sandbox\.UI') { $Proj.csFiles++; Test-CSharp $t (Get-Rel $f.FullName) }
+}
+
+# ---------------------------------------------------------------- project-level
+$fontFiles = @()
+$projRoot = $root
+foreach ($probe in @($root, (Split-Path $root -Parent), (Split-Path (Split-Path $root -Parent) -Parent))) {
+    if ($probe -and (Get-ChildItem -LiteralPath $probe -Filter *.sbproj -File -ErrorAction SilentlyContinue)) { $projRoot = $probe; break }
+}
+$fontFiles = @(Get-ChildItem -LiteralPath $projRoot -Recurse -File -Include *.ttf, *.otf -ErrorAction SilentlyContinue | ForEach-Object { ($_.BaseName -replace '[-_ ]', '').ToLowerInvariant() })
+
+if ($Proj.scssFiles -gt 0) {
+    $used = @($Proj.fonts.Keys)
+    if ($used.Count -eq 0) {
+        Add-Finding '(project)' 0 'overused-font' 'warn' "No font-family anywhere: every label falls back to the engine default (Roboto, from core rootpanel.scss) at the default 13px. This is the unmistakable 'stock s&box UI' look. Choose display and text faces that fit the game and ship them in the project." ''
+    }
+    else {
+        $custom = @($used | Where-Object { $DefaultTrio -notcontains $_ -and $_ -notmatch '^material ' -and $_ -ne 'twemoji mozilla' -and $_ -notmatch '^roboto (mono|condensed)$' })
+        $trioUsed = @($used | Where-Object { $DefaultTrio -contains $_ })
+        if ($custom.Count -eq 0 -and $trioUsed.Count -gt 0) {
+            Add-Finding '(project)' 0 'overused-font' 'warn' "Only engine-bundled faces ($($trioUsed -join ', ')). Roboto, Poppins and Inter ship with s&box and are on nearly every s&box game and editor tool, so the UI reads as a template. Pick faces with character from the game's world; keep Roboto Mono only for numbers/data if wanted." ($trioUsed -join ', ')
+        }
+        foreach ($fnt in $used) {
+            if ($OtherOverused -contains $fnt) { Add-Finding '(project)' 0 'overused-font' 'info' "'$fnt' is one of the faces generated UIs converge on. Fine if chosen; check it was." $fnt }
+            if ($EngineFonts -contains $fnt -or $fnt -match '^\$') { continue }
+            $key = ($fnt -replace '[-_ ]', '')
+            $where = ($Proj.fonts[$fnt] | Select-Object -First 1)
+            if (@('monospace', 'sans-serif', 'serif', 'system-ui', 'cursive', 'fantasy', 'ui-monospace', 'ui-sans-serif', 'arial', 'helvetica', 'consolas', 'courier new', 'segoe ui', 'times new roman', 'verdana', 'tahoma') -contains $fnt) {
+                Add-Finding $where.Split(':')[0] ([int]($where.Split(':')[-1])) 'font-missing' 'warn' "font-family '$fnt' is a web generic or OS font. s&box maps generics to Windows system fonts (sans-serif->Arial, monospace->Consolas, serif->Times New Roman, fantasy->Impact) and resolves OS fonts only where installed, so Linux/Steam Deck players can get a fallback face. It also ignores everything after the first comma (no fallback stack). Ship the face in the project, or use Roboto Mono for monospace." $fnt
+                continue
+            }
+            if (-not ($fontFiles | Where-Object { $_ -like "$key*" })) {
+                Add-Finding $where.Split(':')[0] ([int]($where.Split(':')[-1])) 'font-missing' 'warn' "font-family '$fnt' is neither engine-bundled nor found as a .ttf/.otf under the project. Unknown fonts fall back silently, so the screen shows a different face than the stylesheet says. Add the font file (e.g. Assets/fonts/) or fix the name." $fnt
+            }
+        }
+    }
+    if ($Proj.literalColorDecls -ge 25 -and $Proj.varColorDecls -lt ($Proj.literalColorDecls / 4)) {
+        Add-Finding '(project)' 0 'hardcoded-colors' 'warn' "$($Proj.literalColorDecls) colour declarations use literal values vs $($Proj.varColorDecls) using `$variables; $($Proj.colors.Count) distinct hex colours. No token system: put the palette in a shared _theme.scss and @import it." ''
+    }
+    elseif ($Proj.colors.Count -ge 30) {
+        Add-Finding '(project)' 0 'color-drift' 'info' "$($Proj.colors.Count) distinct hex colours across the stylesheets. Check for near-duplicates that should be one token." ''
+    }
+    if ($Proj.spacingCount -ge 15) {
+        $top = $Proj.spacing.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 2
+        $share = (($top | Measure-Object Value -Sum).Sum) / $Proj.spacingCount
+        if ($share -ge 0.8) {
+            Add-Finding '(project)' 0 'monotonous-spacing' 'info' "$([Math]::Round($share*100))% of $($Proj.spacingCount) spacing values are $((($top | ForEach-Object { $_.Key }) -join ' / ')). Same gap everywhere = no grouping. Tight inside groups, generous between them." ''
+        }
+    }
+    if ($Proj.weakEase -gt 0) {
+        $sizes = @($Proj.fontSizes.Keys | Sort-Object)
+        $maxStep = 0; for ($i = 1; $i -lt $sizes.Count; $i++) { $r = $sizes[$i] / $sizes[$i - 1]; if ($r -gt $maxStep) { $maxStep = $r } }
+        if (($sizes[-1] / $sizes[0]) -lt 1.6) {
+            Add-Finding '(project)' 0 'flat-type-hierarchy' 'info' "Font sizes span only $($sizes[0])px-$($sizes[-1])px. Headings, values and captions need visibly different steps (>=1.25x between roles)." ($sizes -join ', ')
+        }
+    }
+}
+
+# ---------------------------------------------------------------- output
+$sorted = $Findings | Sort-Object @{ e = { - $SevRank[$_.severity] } }, file, line
+if ($Json) {
+    [pscustomobject]@{
+        scanned  = @{ scss = $Proj.scssFiles; razor = $Proj.razorFiles; csharp = $Proj.csFiles; root = $root }
+        counts   = @{ error = @($sorted | Where-Object severity -eq 'error').Count; warn = @($sorted | Where-Object severity -eq 'warn').Count; info = @($sorted | Where-Object severity -eq 'info').Count }
+        findings = @($sorted)
+        note     = 'Static scan only. It cannot see layout, contrast, overflow or scale; verify on the live UI with sbox-cli ui_* tools.'
+    } | ConvertTo-Json -Depth 5
+}
+else {
+    "Scanned $($Proj.scssFiles) scss, $($Proj.razorFiles) razor, $($Proj.csFiles) UI C# file(s) under $root"
+    if ($sorted.Count -eq 0) { "No findings. (Static scan only: layout, contrast, overflow and scaling still need the live check.)" }
+    foreach ($g in ($sorted | Group-Object rule)) {
+        ""
+        "[$($g.Group[0].severity.ToUpper())] $($g.Name)  x$($g.Count)"
+        "  $($g.Group[0].message)"
+        foreach ($f in ($g.Group | Select-Object -First 12)) {
+            $loc = if ($f.line -gt 0) { "$($f.file):$($f.line)" } else { $f.file }
+            "    $loc  $($f.snippet)"
+        }
+        if ($g.Count -gt 12) { "    ... $($g.Count - 12) more" }
+    }
+}
+if ($Findings.Count -gt 0) { exit 2 } else { exit 0 }
