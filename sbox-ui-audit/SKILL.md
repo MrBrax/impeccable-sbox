@@ -3,6 +3,7 @@ name: sbox-ui-audit
 description: "Audit and slop-check s&box game UI built with Razor panels and SCSS: engine-compatibility errors that silently drop styles, AI-generated/template tells, legibility at game resolutions, Razor rebuild performance, theming, and a live visual check through the s&box editor (sbox-cli ui_* tools). Use when asked to audit, review, critique, polish or 'de-slop' an s&box HUD, menu, scoreboard, world panel, .razor or .razor.scss file, or when the folder has a .sbproj and the request is about UI quality."
 argument-hint: "[audit|slop|scan] [target folder, .razor or .razor.scss]"
 user-invocable: true
+license: Apache-2.0 (derived from Impeccable by Paul Bakaus; see NOTICE.md)
 ---
 
 # s&box UI audit and slop check
@@ -32,7 +33,9 @@ These are verified against the engine source and decide whether a finding is rea
    are 1080p px. At 720p they draw at 0.667x; layout width = 1080 x aspect (1440 at 4:3, 1728 at 16:10
    Steam Deck, 1920 at 16:9, 2520 at 21:9). Width is what changes between players, not height.
 6. **Roboto, Poppins, Inter ship with the engine** and are on nearly every s&box game and tool. They are
-   the s&box "default look", the equivalent of the web's Inter-everywhere.
+   the s&box "default look", the equivalent of the web's Inter-everywhere. Poppins and emoji icons are
+   community in-jokes from early s&box (see the catalogue's heritage note); Material Symbols is
+   unoriginal but not slop, so it is never a deduction on its own.
 7. **PanelComponent Razor trees rebuild only when `BuildHash()` changes**, `StateHasChanged()` is called,
    or a bind updates. Stale HUD values and rebuild-every-frame are the two Razor failure modes.
 

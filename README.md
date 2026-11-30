@@ -35,6 +35,15 @@ pwsh -NoProfile -File sbox-ui-audit/scripts/scan.ps1 -Path <project or UI folder
 Exit 0 = no findings, 2 = findings. Severities: `error` (the engine will drop or break it), `warn`
 (slop or a defect to verify), `info` (review prompt).
 
+## License and attribution
+
+Apache License 2.0, as the original. Derived from [Impeccable](https://github.com/pbakaus/impeccable)
+by Paul Bakaus (Copyright 2025, Apache-2.0); `NOTICE.md` lists which files derive from which and what
+changed. Keep `LICENSE` and `NOTICE.md` with any copy you redistribute (the skill folder carries its
+own copies of both so it can be copied on its own). Not affiliated with Impeccable or Facepunch Studios.
+
+## Engine facts
+
 Engine facts were verified against the s&box engine source (`Sandbox.Engine/Systems/UI`, `Length.cs`,
 `Easing.cs`, `game/core/styles`, `game/addons/tools/Code/Mcp/Ui.cs`) as of 2026-11-30. If the
 engine adds a property, extend `$KnownProperties` in `scan.ps1` and the list in `reference/sbox-scss.md`.

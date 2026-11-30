@@ -1,5 +1,7 @@
 # Live visual check through sbox-cli
 
+<!-- Adapted from Impeccable (https://github.com/pbakaus/impeccable, Apache-2.0, Copyright 2025 Paul Bakaus); modified for s&box. See NOTICE.md. -->
+
 The s&box counterpart of Impeccable's browser overlay and screenshot pass. The editor exposes a
 `ui` toolset over `sbox-cli` (a local named pipe, no network). Use it to see what actually rendered,
 not what the SCSS says.
@@ -30,7 +32,8 @@ so in the report and continue from source. Never launch a second editor on a pro
 {"name":"read_console","arguments":{"minimumLevel":"Warn","limit":200,"filter":"rule"}}
 ```
 
-Also filter for `Unknown Property`, `Unhandled`, `Missing import`, `Error when building render tree`,
+Also filter for `Unknown Property`, `Unhandled`, `Missing import`, `FontManager: Font` (a family
+found neither in the project nor on the system), `Error when building render tree`,
 `Error calculating hash`, and `compile_status` for C# errors. Every `Skipping malformed rule` line is a
 P1 (a whole block of styling silently gone); map it back to file:line and the scanner's
 `unsupported-*` findings. Saving a `.scss` hotloads it, so a fresh warning appears on each save.

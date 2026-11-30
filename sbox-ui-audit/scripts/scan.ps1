@@ -1,3 +1,5 @@
+# Adapted from Impeccable (https://github.com/pbakaus/impeccable, Apache-2.0, Copyright 2025 Paul Bakaus); modified for s&box. See NOTICE.md.
+# Rule set derived from Impeccable's detector; this implementation is new.
 <#
 .SYNOPSIS
   Static detector for s&box Razor/SCSS UI: engine-compatibility errors, AI-slop tells,
@@ -524,7 +526,7 @@ function Test-RazorFile([string] $file, [string] $rel, $allScssText) {
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $l = $lines[$i]; $ln = $i + 1
         if ($l -match $emojiRx) {
-            Add-Finding $rel $ln 'emoji-icon' 'warn' "Emoji in markup. Emoji standing in for icons is a placeholder tell and renders in Twemoji, off-style from your art. Use the icon font (<i>icon_name</i>, Material Symbols) or authored SVG/PNG icons in one consistent style." $l
+            Add-Finding $rel $ln 'emoji-icon' 'warn' "Emoji in markup. A proud s&box tradition (early tutorials were full of them, and Garry has never met a UI that couldn't use one more), but they render in Twemoji's style, not your game's, and read as placeholder. Use authored icons in one consistent style, or an icon font if nothing better exists yet." $l
         }
         if ($l -match '\bstyle\s*=\s*"([^"]*)"' -and $Matches[1] -notmatch '@' -and $Matches[1] -match ':') {
             Add-Finding $rel $ln 'inline-style' 'info' "Static inline style attribute. Bypasses the stylesheet and its variables; move to the .razor.scss. (Dynamic inline styles like style=""width: @(Health)%"" are fine.)" $l
@@ -537,10 +539,10 @@ function Test-RazorFile([string] $file, [string] $rel, $allScssText) {
             if ($t -match "(?i)\b($Buzzwords)\b") { Add-Finding $rel $ln 'marketing-buzzword' 'warn' "Buzzword '$($Matches[1])' in UI copy. Say what the button or mode literally does, in the game's own language." $t }
             if ($t -match '(?i)\btheat(er|re)\b') { Add-Finding $rel $ln 'theater-slop-phrase' 'warn' "'theater' framing is a generated-copy tic. Say plainly what it does." $t }
             if ($t -match '(?i)lorem ipsum|placeholder|todo|tbd|sample text') { Add-Finding $rel $ln 'placeholder-copy' 'warn' "Placeholder copy shipped in UI." $t }
-            if ($t -match '^\s*0[1-9]\s*$|^\s*0[1-9]\s*[./—-]') { Add-Finding $rel $ln 'numbered-section-labels' 'info' "'01 / 02' numbering. Only keep it if the order is information the player needs (steps of a tutorial)." $t }
+            if ($t -match '^\s*0[1-9]\s*$|^\s*0[1-9]\s*[./\u2014-]') { Add-Finding $rel $ln 'numbered-section-labels' 'info' "'01 / 02' numbering. Only keep it if the order is information the player needs (steps of a tutorial)." $t }
         }
     }
-    $emCount = ([regex]::Matches($markup, '—|&mdash;')).Count
+    $emCount = ([regex]::Matches($markup, '\u2014|&mdash;')).Count
     if ($emCount -ge 6) { Add-Finding $rel 1 'em-dash-overuse' 'info' "$emCount em-dashes in UI copy: an AI cadence tell. Prefer commas, colons, periods." '' }
 
     if ($markup -match '\b(onclick|@onclick|onmousedown|@onmousedown)\s*=') {
@@ -599,17 +601,21 @@ if ($Proj.scssFiles -gt 0) {
         if ($custom.Count -eq 0 -and $trioUsed.Count -gt 0) {
             Add-Finding '(project)' 0 'overused-font' 'warn' "Only engine-bundled faces ($($trioUsed -join ', ')). Roboto, Poppins and Inter ship with s&box and are on nearly every s&box game and editor tool, so the UI reads as a template. Pick faces with character from the game's world; keep Roboto Mono only for numbers/data if wanted." ($trioUsed -join ', ')
         }
+        if ($used -contains 'poppins') {
+            $n = @($Proj.fonts['poppins']).Count
+            Add-Finding '(project)' 0 'poppins' 'warn' "Poppins ($n declaration(s)). The unofficial font of early s&box: every 2021 tutorial, half the dev streams, and a good share of the game menus that copied them. The community will clock it from across the room. If the game's world really is round geometric friendliness, keep it on purpose; otherwise pick a face that sounds like your game." (($Proj.fonts['poppins'] | Select-Object -First 3) -join ', ')
+        }
         foreach ($fnt in $used) {
             if ($OtherOverused -contains $fnt) { Add-Finding '(project)' 0 'overused-font' 'info' "'$fnt' is one of the faces generated UIs converge on. Fine if chosen; check it was." $fnt }
             if ($EngineFonts -contains $fnt -or $fnt -match '^\$') { continue }
             $key = ($fnt -replace '[-_ ]', '')
             $where = ($Proj.fonts[$fnt] | Select-Object -First 1)
             if (@('monospace', 'sans-serif', 'serif', 'system-ui', 'cursive', 'fantasy', 'ui-monospace', 'ui-sans-serif', 'arial', 'helvetica', 'consolas', 'courier new', 'segoe ui', 'times new roman', 'verdana', 'tahoma') -contains $fnt) {
-                Add-Finding $where.Split(':')[0] ([int]($where.Split(':')[-1])) 'font-missing' 'warn' "font-family '$fnt' is a web generic or OS font. s&box maps generics to Windows system fonts (sans-serif->Arial, monospace->Consolas, serif->Times New Roman, fantasy->Impact) and resolves OS fonts only where installed, so Linux/Steam Deck players can get a fallback face. It also ignores everything after the first comma (no fallback stack). Ship the face in the project, or use Roboto Mono for monospace." $fnt
+                Add-Finding $where.Split(':')[0] ([int]($where.Split(':')[-1])) 'system-font' 'info' "font-family '$fnt' is a web generic or OS font. It works: s&box maps generics to Windows fonts (sans-serif->Arial, monospace->Consolas, serif->Times New Roman, fantasy->Impact) and uses installed system fonts. But it depends on each player's machine (Linux/Steam Deck may not have it; the engine logs `FontManager: Font '...' not found` and substitutes), and the face is an OS default rather than a choice. Ship the face in the project, or use Roboto Mono for monospace." $fnt
                 continue
             }
             if (-not ($fontFiles | Where-Object { $_ -like "$key*" })) {
-                Add-Finding $where.Split(':')[0] ([int]($where.Split(':')[-1])) 'font-missing' 'warn' "font-family '$fnt' is neither engine-bundled nor found as a .ttf/.otf under the project. Unknown fonts fall back silently, so the screen shows a different face than the stylesheet says. Add the font file (e.g. Assets/fonts/) or fix the name." $fnt
+                Add-Finding $where.Split(':')[0] ([int]($where.Split(':')[-1])) 'font-missing' 'warn' "font-family '$fnt' is neither engine-bundled nor a .ttf/.otf in the project. If it is an installed system font it renders on this machine only; otherwise the engine logs `FontManager: Font '$fnt' not found` and substitutes a default face, so the screen differs from the stylesheet. Ship the font file in the project (e.g. Assets/fonts/) or fix the name." $fnt
             }
         }
     }

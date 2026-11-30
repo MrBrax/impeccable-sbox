@@ -117,9 +117,12 @@ pretty), `box-sizing` (already border-box), `user-select`, `will-change`, `verti
 - `font-family` uses **only the first name** in a comma list; there is no fallback stack.
 - Generics map to Windows fonts: `sans-serif`/`system-ui` -> Arial, `serif` -> Times New Roman,
   `monospace` -> Consolas, `cursive` -> Comic Sans MS, `fantasy` -> Impact, `ui-rounded` -> Poppins.
-  OS fonts resolve only where installed (not on Linux/Steam Deck).
-- Unknown names fall back silently. Fonts load from `.ttf`/`.otf` files in the project (any mounted
-  folder, conventionally `Assets/fonts/`) referenced by family name.
+- Lookup order (`FontManager.TypefaceFromStyle`): fonts loaded from the project/engine first, then
+  **installed system fonts**, which do work. If the family is not on the system either, the engine
+  logs `FontManager: Font '<name>' not found` and draws a default face. So a system font renders on
+  the developer's Windows machine and may silently differ on players' machines (Linux, Steam Deck).
+- Ship fonts as `.ttf`/`.otf` files in the project (conventionally `Assets/fonts/`), referenced by
+  family name.
 - Engine-bundled: Roboto (+ Condensed, Mono), Poppins, Inter, Material Icons / Material Symbols
   (Outlined, Rounded, Sharp), Twemoji. The engine root sheet sets `IconPanel, i` to
   `Material Symbols Outlined`, so `<i>settings</i>` renders an icon.

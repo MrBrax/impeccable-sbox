@@ -1,5 +1,7 @@
 # Audit procedure and report
 
+<!-- Adapted from Impeccable (https://github.com/pbakaus/impeccable, Apache-2.0, Copyright 2025 Paul Bakaus); modified for s&box. See NOTICE.md. -->
+
 A technical, measurable audit of s&box game UI. Don't fix; document for fix passes. Five dimensions,
 0-4 each, total /20. Adapted from Impeccable's web audit: browser-only checks (ARIA, semantic HTML,
 media queries, touch gestures, bundle size) are replaced by what matters in an s&box game.

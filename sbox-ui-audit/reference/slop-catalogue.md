@@ -1,5 +1,7 @@
 # Slop catalogue for s&box UI
 
+<!-- Adapted from Impeccable (https://github.com/pbakaus/impeccable, Apache-2.0, Copyright 2025 Paul Bakaus); modified for s&box. See NOTICE.md. -->
+
 Impeccable's detector rules, translated to what they look like in s&box SCSS and Razor, plus tells
 that only exist in s&box games. `scan.ps1 rule` = the scanner flags it statically; `look` = only a
 screenshot can tell. Every pattern is a default, not a crime: an art direction the brief actually
@@ -15,10 +17,31 @@ game's world: its materials, its faction colours, its diegesis.
 | Tell | What it looks like | Detect |
 |---|---|---|
 | Stock engine type | No `font-family` at all (Roboto 13px everywhere), or only Poppins / Inter / Roboto, the faces the engine ships and its own menus use | `overused-font` |
+| Poppins | See below. Gets its own rule because the community will notice before you do | `poppins` |
 | Unstyled defaults | 13px white Roboto labels, row-direction panels that should stack, text with no backing over the 3D scene | look + `ui_panel_dump styles` |
 | Template HUD | Glass pill health bar bottom-left, neon ammo bottom-right, kill feed top-right, identical in any game | look |
-| Material Symbols as personality | Icon font glyphs in coloured rounded-square tiles above every label | look |
-| Emoji icons | 🚀 ⚡ 🎯 in markup, rendered by Twemoji in a style unrelated to the game | `emoji-icon` |
+| Icon tiles | Icon font glyphs in coloured rounded-square tiles above every label (the tile is the tell, not the icon set) | look |
+| Emoji icons | 🚀 ⚡ 🎯 in markup, rendered by Twemoji in a style unrelated to the game. See below | `emoji-icon` |
+
+### Poppins and emoji: a note on heritage
+
+Two tells are funnier in s&box than anywhere else, because the community has history with them.
+
+**Poppins.** Early s&box ran on it: the first wave of tutorials, sample UIs and dev-stream menus all
+set `font-family: Poppins`, and a generation of games copied the sheet along with it. It still ships
+with the engine and still shows up in its own menus. It is a perfectly good geometric sans; the
+problem is that seasoned s&box players read it as "built from the 2021 tutorial and never revisited".
+Flag it at `warn`. Keep it only when round, friendly geometry is genuinely the game's voice, and say
+so in the report.
+
+**Emoji.** Garry likes emoji in UIs, early tutorials used them liberally, and Twemoji ships with the
+engine, so 🔫 💀 🏆 as icons are practically a house style. Affection aside, they render in Twemoji's
+flat cartoon style regardless of your art direction, at whatever size the label is, and they read as
+placeholder in anything that is not a jokey sandbox mode. Flag at `warn`. A deliberately silly game
+can earn them; a tactical shooter cannot.
+
+Tone for the report: a light line of acknowledgement is fine ("the Poppins-and-🔫 starter kit"), but
+the finding still needs the concrete fix.
 | Engine-menu imitation | Copying the s&box main menu's blue-glass, gradient-text achievement look into a game that is not that | look |
 | Bounce toasts | `transition: all 0.4s bounce-out` on popups (the engine's own overlay does it; don't inherit it) | `bounce-easing` |
 | Liveness theatre | Pulsing dots, shimmer sweeps, breathing glows on static info | `perpetual-animation` |
@@ -106,13 +129,28 @@ game's world: its materials, its faction colours, its diegesis.
 | unsupported-at-rule (`@media`...) | block skipped | `unsupported-at-rule` |
 | unsupported-unit (`ch`, `pt`...) | value parses to null | `unsupported-unit` |
 | no-pointer-events | buttons dead, hover never fires | `no-pointer-events` + `ui_hit_test` |
-| font-missing / generic font | silent fallback face; OS fonts absent on Linux/Deck | `font-missing` |
+| font-missing | not in the project or engine: renders only where installed, otherwise a substitute face + `FontManager: Font '...' not found` | `font-missing` |
+| system-font (info) | generic / OS font: works, but depends on the player's machine | `system-font` |
 | stale-razor-tree | HUD values frozen | `stale-razor-tree` + live check |
 | buildhash-every-frame / statehaschanged-every-frame | full rebuild every frame | scanner + `perf_ui` |
 
+## Unoriginal, but not slop: Material Icons / Symbols
+
+The engine root sheet maps `<i>name</i>` to Material Symbols, so most s&box games use it. That
+makes it unoriginal, not slop: it is a real, consistent, legible icon system, and it is far better than
+emoji or mixed sets. Treat it like this:
+
+- **Not a finding, not a score deduction** when used consistently (one family, one weight, sized to
+  the text, aligned to the baseline or centre).
+- **Mention it under Positive Findings or as an originality note** when the rest of the UI has a
+  strong art direction: "icons are stock Material Symbols; authored icons would carry the world
+  further." That is an opportunity, not a defect.
+- **It becomes a finding** only when it breaks: Outlined mixed with Rounded or Filled, Material mixed
+  with emoji or another set, icons at random sizes, or icons in coloured tiles (the icon-tile tell).
+
 ## Things that are fine (don't flag)
 
-- Material Symbols icons used consistently at one weight, sized to the text.
+- Material Symbols icons used consistently at one weight, sized to the text (see above).
 - Roboto Mono / tabular numerals for timers, ammo, scores (data, not costume).
 - Glow on something that *is* a light in the fiction.
 - Uppercase tracked micro-labels as captions next to the value they label in a HUD stat block
