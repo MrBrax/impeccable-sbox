@@ -61,6 +61,32 @@ button's centre: the first hit whose `PointerEvents` is not `None` takes the cli
 also a bug: `pointer-events: all` on a full-screen HUD root frees the mouse cursor and steals
 clicks from gameplay; scope it to menus or to the specific controls.
 
+**3b. Game input while the cursor is visible.** Verified in `InputContext.OnMouseButton` and
+`UISystem` (input state update). In a running game, as soon as any visible screen root wants mouse
+input, the mouse switches to UI mode:
+
+| Input | Cursor over a `pointer-events: all` panel | Cursor over empty space / a `none` panel |
+|---|---|---|
+| Mouse button **press** (`attack1`/`attack2` = mouse1/mouse2 by default, anything bound to a mouse button) | **not sent to the game**, goes to the panel as a click | **sent to the game** |
+| Mouse button **release** | sent to the game *and* the panel | sent to the game |
+| Keyboard binds (jump, reload, use...) | sent to the game, unless a panel has keyboard focus (a TextEntry) | same |
+| Mouse look | stopped (unless the panel sets `MouseCapture`) | stopped |
+
+What to flag:
+- **UI that polls mouse actions** (`Input.Pressed("attack1")`, `Input.Down("attack2")`) to confirm,
+  select or close something while the cursor is shown: it silently never fires over the panel, and
+  `Input.Released` can arrive without a matching press. Use panel events (`onclick`, `onmousedown`,
+  `OnMouseDown( MousePanelEvent e )`, `e.Button == "mouseleft"`). Scanner: `mouse-action-in-ui`.
+- **Click-through to gameplay** (P1 when it fires weapons): a menu with the cursor shown but gaps
+  between its panels. Clicking a gap fires `attack1` in the game. Modal menus need a full-screen
+  backdrop with `pointer-events: all`; a non-modal overlay (inventory over live gameplay) should be
+  deliberate about it. Live check: `ui_hit_test` on the gaps.
+- **Deliberate pass-through:** `ButtonInput = PanelInputType.Game` on a panel forwards mouse presses
+  to the game while hovering it (and keyboard while it has focus). Correct for e.g. a radial wheel that
+  should still let you shoot; wrong anywhere a click is meant for the UI.
+- **Keyboard binds stay live:** with a menu open, WASD and other binds still move and act in the game
+  unless something takes keyboard focus. Check the game pauses or ignores input when it should.
+
 **4. Text belongs in labels with real content.** Placeholder copy, `TODO`, lorem, or English text
 where the project uses localisation tokens (`#menu.play`, resolved from the project's localization files) is a
 finding. Mixed tokenised/raw strings in one project = i18n gap (P2).

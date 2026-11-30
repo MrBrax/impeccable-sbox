@@ -129,6 +129,8 @@ the finding still needs the concrete fix.
 | unsupported-at-rule (`@media`...) | block skipped | `unsupported-at-rule` |
 | unsupported-unit (`ch`, `pt`...) | value parses to null | `unsupported-unit` |
 | no-pointer-events | buttons dead, hover never fires | `no-pointer-events` + `ui_hit_test` |
+| mouse-action-in-ui | `Input.Pressed("attack1")` in UI never fires over a pointer-events panel; release arrives alone | `mouse-action-in-ui` |
+| click-through | cursor shown, click on a gap fires the weapon | `ui_hit_test` on gaps |
 | font-missing | not in the project or engine: renders only where installed, otherwise a substitute face + `FontManager: Font '...' not found` | `font-missing` |
 | system-font (info) | generic / OS font: works, but depends on the player's machine | `system-font` |
 | stale-razor-tree | HUD values frozen | `stale-razor-tree` + live check |

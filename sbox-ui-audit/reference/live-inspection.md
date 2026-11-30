@@ -102,7 +102,9 @@ overflow risk.
 **Hit targets.** `ui_hit_test` at each control's centre (screen px from the dump's rect). The first hit
 with `PointerEvents` != `None` takes the click; if it is a decorative overlay, clicks are eaten. Also
 hit-test a gameplay area of the screen during play: if a HUD panel answers with `All`, the HUD is
-stealing input. Target size: >= 32x32 layout px for mouse, >= 48x48 if the game targets Steam Deck or
+stealing input. With a menu open, hit-test the **gaps** between its panels too: if nothing answers with
+`All`, a click there is sent to the game as `attack1` (mouse presses only reach the game when the
+hovered panel isn't taking pointer events; see razor.md 3b). Target size: >= 32x32 layout px for mouse, >= 48x48 if the game targets Steam Deck or
 controller cursor.
 
 **Cost.** `ui_batch_stats`: `PanelsRendered`, `DrawCalls`, `InstancesPerDrawCall` (higher is better;

@@ -476,7 +476,7 @@ function Get-PerFrameToken([string] $expr) {
     if ($m.Success) { return $m.Groups[1].Value } else { return $null }
 }
 
-function Test-CSharp([string] $text, [string] $rel, [int] $lineOffset = 0) {
+function Test-CSharp([string] $text, [string] $rel, [int] $lineOffset = 0, [string] $mouseSev = $null) {
     $text = [regex]::Replace($text, '/\*[\s\S]*?\*/', { param($m) ($m.Value -replace '[^\n]', '') })
     $text = [regex]::Replace($text, '(?m)//.*$', '')
     $text = [regex]::Replace($text, '@\*[\s\S]*?\*@', { param($m) ($m.Value -replace '[^\n]', '') })
@@ -492,6 +492,12 @@ function Test-CSharp([string] $text, [string] $rel, [int] $lineOffset = 0) {
             Add-Finding $rel ((Get-LineAt $text $m.Index) + $lineOffset) 'buildhash-every-frame' 'warn' "BuildHash includes $tok, which changes every frame, so the Razor tree rebuilds every frame. Hash what is displayed, or a quantised clock ((int)Time.Now / Time.Now.FloorToInt())." $m.Value
         }
     }
+    # Mouse-bound actions polled from UI code. With the cursor visible, InputContext.OnMouseButton only
+    # forwards a mouse PRESS to the game when the hovered panel lacks pointer-events: all (or has
+    # ButtonInput = Game); releases always go through. So over this panel, Pressed/Down never fire.
+    if ($mouseSev) { foreach ($m in [regex]::Matches($text, '(?i)Input\.(Pressed|Down|Released)\s*\(\s*"(attack1|attack2)"|Input\.Keyboard\.(Pressed|Down|Released)\s*\(\s*"(mouse1|mouse2|mouse3|mouse4|mouse5)"')) {
+        Add-Finding $rel ((Get-LineAt $text $m.Index) + $lineOffset) 'mouse-action-in-ui' $mouseSev "UI code polls a mouse-bound action ($($m.Value)). While the cursor is visible, a mouse PRESS reaches the game only if the panel under the cursor lacks pointer-events: all (or sets ButtonInput = PanelInputType.Game). Over this panel, Pressed/Down never fire, but Released still does (a release with no press). Keyboard binds are unaffected. Use panel events (onclick, onmousedown, OnMouseDown(MousePanelEvent e)) for clicks on UI.$(if ($mouseSev -eq 'info') { ' (This component''s stylesheet does not set pointer-events: all, so it is fine while the cursor stays hidden; it breaks if the panel ever shows the cursor.)' })" $m.Value
+    } }
     foreach ($mb in (Get-MethodBody $text 'override\s+void\s+(OnUpdate|Tick|OnFixedUpdate|OnPreRender)\s*\(\s*\)')) {
         if ($mb.body -match '\bStateHasChanged\s*\(') {
             Add-Finding $rel ((Get-LineAt $text $mb.index) + $lineOffset) 'statehaschanged-every-frame' 'warn' "StateHasChanged() called from a per-frame method: the Razor tree rebuilds every frame. Put the displayed values in BuildHash, or call StateHasChanged only when the value actually changes." 'StateHasChanged'
@@ -513,7 +519,10 @@ function Test-RazorFile([string] $file, [string] $rel, $allScssText) {
     $partialText = if (Test-Path -LiteralPath $partial) { [IO.File]::ReadAllText($partial) } else { '' }
     $allCode = $code + "`n" + $partialText
     $codeLine = if ($codeIdx.Success) { (Get-LineAt $text $codeIdx.Index) - 1 } else { 0 }
-    Test-CSharp $code $rel $codeLine
+    $side = "$file.scss"; $sideAll = (Test-Path -LiteralPath $side) -and ([IO.File]::ReadAllText($side) -match 'pointer-events\s*:\s*all')
+    $mouseSev = if ($sideAll) { 'warn' } else { 'info' }
+    Test-CSharp $code $rel $codeLine $mouseSev
+    if ($partialText) { Test-CSharp $partialText "$rel.cs" 0 $mouseSev }
 
     $isPanelComponent = ($text -match '@inherits\s+PanelComponent') -or ($partialText -match ':\s*PanelComponent\b')
     $dynamic = [regex]::Matches($markup, '@(?!using\b|inherits\b|namespace\b|attribute\b|implements\b|page\b|inject\b|code\b|ref\b|key\b|on\w+|bind)[A-Za-z_(]').Count
@@ -579,7 +588,19 @@ foreach ($f in $scss) { $Proj.scssFiles++; Test-ScssFile $f.FullName (Get-Rel $f
 foreach ($f in $razor) { $Proj.razorFiles++; Test-RazorFile $f.FullName (Get-Rel $f.FullName) $null }
 foreach ($f in $cs) {
     $t = [IO.File]::ReadAllText($f.FullName)
-    if ($t -match ':\s*(Panel|PanelComponent|RootPanel|WorldPanel|Label|Button)\b|Sandbox\.UI') { $Proj.csFiles++; Test-CSharp $t (Get-Rel $f.FullName) }
+    if ($t -match ':\s*(Panel|PanelComponent|RootPanel|WorldPanel|Label|Button)\b|Sandbox\.UI') {
+        $Proj.csFiles++
+        # mouse-action-in-ui only applies to actual panels; severity depends on whether the panel takes the mouse
+        $isPanel = $t -match 'class\s+\w+\s*:\s*(Panel|PanelComponent|RootPanel|WorldPanel)\b'
+        $sideScss = [IO.Path]::ChangeExtension($f.FullName, '.scss')
+        if (-not (Test-Path -LiteralPath $sideScss)) { $sideScss = "$($f.FullName).scss" }
+        $sev = $null
+        if ($isPanel) {
+            $sev = 'info'
+            if ((Test-Path -LiteralPath $sideScss) -and ([IO.File]::ReadAllText($sideScss) -match 'pointer-events\s*:\s*all')) { $sev = 'warn' }
+        }
+        Test-CSharp $t (Get-Rel $f.FullName) 0 $sev
+    }
 }
 
 # ---------------------------------------------------------------- project-level

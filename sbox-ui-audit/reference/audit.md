@@ -25,6 +25,10 @@ Check for:
 - **Input**: every interactive control reachable (pointer-events, `ui_hit_test`), hover not the only
   way to reveal essential info, a controller/keyboard path for menus if the game targets Deck or
   gamepad, Esc/back closes modals, focus/active state visible.
+- **Cursor-visible input routing** (see razor.md 3b): over a `pointer-events: all` panel, mouse
+  presses (`attack1`/`attack2`) never reach the game, but releases and keyboard binds do; over gaps,
+  clicks fall through and fire in the game. Flag UI logic that polls mouse actions, and menus whose
+  gaps let clicks shoot (P1).
 - **Readable copy**: subtitles/captions for voice if the game has voice; tooltips don't vanish
   before they can be read.
 
