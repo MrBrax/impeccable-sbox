@@ -140,6 +140,40 @@ $ease-out-expo:  cubic-bezier( 0.16, 1, 0.3, 1 );
 $ease-out-quart: cubic-bezier( 0.25, 1, 0.5, 1 );
 ```
 
+## Scroll containers
+
+`overflow: scroll` (or `auto`, which is the same) needs three more things before it works, all
+verified in the engine:
+
+1. **Children that don't shrink.** `flex-shrink` defaults to `1` and `min-width`/`min-height` to `0`
+   (the web gives flex items `min-*: auto`). Along the container's main axis (a `column` list with
+   `overflow-y`, a `row` strip with `overflow-x`), items squash to fit and nothing ever overflows, so
+   the scroll does nothing. Give the items `flex-shrink: 0` (or a `min-height`). Wrapping containers
+   and grids are not affected.
+2. **Pointer events.** The wheel is only sent to UI when the panel under the cursor has
+   `pointer-events: all` (`InputContext.IN_MouseWheel`); then it bubbles up (`OnMouseWheel` ->
+   `Parent`) until something scrolls. Without it the wheel goes to the **game** (weapon switching),
+   and the scrollbar can't be grabbed.
+3. **A scrollbar, if you want one.** `scrollbar-width` defaults to `0`, so no scrollbar is created
+   (`Panel.UpdateScrollbars`) unless CSS sets `scrollbar-width: auto | thin | <length>`. It inherits,
+   so setting it once on a menu root covers its lists. Style it with `scrollbar-color` (or
+   `scrollbar-thumb-color` / `scrollbar-track-color`); `scrollbar-gutter: stable` reserves the space.
+
+```scss
+.list
+{
+    flex-direction: column;
+    overflow-y: scroll;
+    pointer-events: all;
+    scrollbar-width: thin;
+    scrollbar-color: $muted transparent;
+
+    > .row { flex-shrink: 0; }
+}
+```
+
+Scanner rules: `scroll-children-shrink`, `scroll-no-pointer-events`, `scroll-no-scrollbar`.
+
 ## Responsive and accessibility hooks
 
 There are no media queries, no `prefers-reduced-motion`, no `prefers-color-scheme`. Everything is a

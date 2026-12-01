@@ -24,9 +24,10 @@ These are verified against the engine source and decide whether a finding is rea
    One `visibility: hidden` or `--token: x` silently un-styles a component. Highest-value check.
 2. **No `@media`, `@supports`, `@font-face`, `@use`, `var()`, `!important`, `ch` units, `text-wrap`,
    `visibility`, `box-sizing`.** Responsive = a class set from C#. Tokens = SCSS `$variables`.
-3. **`pointer-events` defaults to `none`.** Nothing gets hover or clicks until a panel (or an ancestor;
-   it inherits) sets `pointer-events: all`. Any visible screen root that wants mouse input frees the
-   cursor from gameplay.
+3. **`pointer-events` defaults to `none`.** Nothing gets hover, clicks or the wheel until a panel (or an
+   ancestor; it inherits) sets `pointer-events: all`. Not even `<button>`: its built-in style is only
+   `cursor: pointer`. Any visible screen root that wants mouse input frees the cursor from gameplay.
+   Scroll containers also need `flex-shrink: 0` items and an explicit `scrollbar-width` (default 0).
 4. **Defaults:** `display: flex`, `flex-direction: row` (not column like the web's block flow),
    `font-size: 13px`, font Roboto (engine `rootpanel.scss`), white text.
 5. **ScreenPanel scales to a 1080px-tall canvas** (`AutoScreenScale`, `ConsistentHeight`). Layout px

@@ -56,6 +56,11 @@ label text and child count. Read it for:
 - **Zero-size or off-screen panels** (rect width/height 0, or x/y beyond the root): content that never
   shows. `ui_screenshot` refuses panels with no size.
 - **Overflow:** a child rect extending past its parent's rect while the parent clips, or past the root.
+- **Scroll lists that can't scroll:** seed enough rows to overflow, then dump the list. If the rows'
+  heights sum to the container's height (each squashed smaller than its content), the items are
+  shrinking (`flex-shrink` defaults to 1). Hover the list and `ui_hit_test` the cursor point: the top hit
+  must show `PointerEvents: All`, or the wheel goes to the game. A scrollbar shows up as an extra
+  `ScrollBar` child at the end of the list's children; none means `scrollbar-width` was never set.
 - **Root size and scale:** the root rect is the layout canvas (1080 tall under ConsistentHeight).
 
 Then look at each surface:

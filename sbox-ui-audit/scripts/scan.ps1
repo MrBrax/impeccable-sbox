@@ -234,6 +234,119 @@ $Proj = @{
     fonts = @{}; colors = @{}; spacing = @{}; spacingCount = 0; hasPointerAll = $false
     scssFiles = 0; razorFiles = 0; csFiles = 0; vars = @{}; literalColorDecls = 0; varColorDecls = 0
     fontSizes = @{}; onclickFiles = @(); intro = $false; weakEase = 0; weakEaseAt = $null
+    peRules = (New-Object System.Collections.Generic.List[object])   # pointer-events rules: value, compound, state
+    sbRules = (New-Object System.Collections.Generic.List[object])   # scrollbar-width rules (it inherits)
+    scrollCandidates = (New-Object System.Collections.Generic.List[object])
+}
+
+# ---------------------------------------------------------------- selector helpers
+function Split-Selectors([string] $sel) { return @(Split-TopLevel $sel ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+
+# Full selectors for a nested SCSS block (& substitution, comma cartesian product).
+function Get-FullSelectors($b) {
+    $mine = Split-Selectors $b.selector
+    if (-not $b.parent -or $b.parent.selector -eq '<top>') { return , $mine }
+    $out = @()
+    foreach ($p in (Get-FullSelectors $b.parent)) {
+        foreach ($c in $mine) { if ($c.Contains('&')) { $out += $c.Replace('&', $p) } else { $out += "$p $c" } }
+    }
+    return , $out
+}
+
+# The last compound of a selector, parsed: tag, classes, id, pseudo-classes.
+function Get-LastCompound([string] $sel) {
+    $s = [regex]::Replace($sel, '\([^()]*\)', '')           # drop :not(...) / :nth-child(...) arguments
+    $parts = @($s -split '\s*[>+~]\s*|\s+' | Where-Object { $_ })
+    if ($parts.Count -eq 0) { return $null }
+    $c = $parts[-1]
+    # "X > *" / "X *": the rule reaches X's descendants, so treat it as X, matched on a strict ancestor only.
+    $childOf = $false
+    if ($c -match '^\*(:[\w-]+)*$' -and $parts.Count -gt 1) { $c = $parts[-2]; $childOf = $true }
+    $tag = if ($c -match '^([A-Za-z][\w-]*|\*)') { $Matches[1].ToLowerInvariant() } else { $null }
+    $classes = @([regex]::Matches($c, '\.([\w-]+)') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
+    $id = if ($c -match '#([\w-]+)') { $Matches[1].ToLowerInvariant() } else { $null }
+    $pseudo = @([regex]::Matches($c, ':+([\w-]+)') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
+    return [pscustomobject]@{ tag = $tag; classes = $classes; id = $id; pseudo = $pseudo; text = $c; childOf = $childOf; global = ($c -eq '*' -and $parts.Count -eq 1) }
+}
+
+# Does a compound match an element (names = element names it answers to, classes, id)?
+function Test-CompoundMatch($cmp, [string[]] $names, [string[]] $classes, [string] $id, [bool] $isSelf = $false, [bool] $dynamicClasses = $false) {
+    if (-not $cmp) { return $false }
+    if ($cmp.global) { return $true }
+    if ($cmp.childOf -and $isSelf) { return $false }
+    if ($cmp.tag -and $cmp.tag -ne '*' -and ($names -notcontains $cmp.tag)) { return $false }
+    if ($dynamicClasses) {
+        # Classes can be added from code (SetClass on <root>, class="@(...)"): a rule like Menu.open still
+        # applies once toggled. Require an anchor (the tag, or one class the element really has).
+        $present = @($cmp.classes | Where-Object { $classes -contains $_ }).Count
+        if (-not $cmp.tag -and $present -eq 0) { return $false }
+        if ($cmp.id -and $cmp.id -ne $id) { return $false }
+        return $true
+    }
+    foreach ($k in $cmp.classes) { if ($classes -notcontains $k) { return $false } }
+    if ($cmp.id -and $cmp.id -ne $id) { return $false }
+    if (-not $cmp.tag -and $cmp.classes.Count -eq 0 -and -not $cmp.id) { return $false }
+    return $true
+}
+
+# Is $rule the same selector as $base with extra classes on some compounds (Scoreboard.visible vs Scoreboard,
+# Menu.open .list vs Menu .list)? Such a rule applies once code toggles the class.
+function Test-SelectorVariant([string] $rule, [string] $base) {
+    $split = { param($s) @(([regex]::Replace($s, '\([^()]*\)', '')) -split '\s*[>+~]\s*|\s+' | Where-Object { $_ }) }
+    $r = @(& $split $rule); $b = @(& $split $base)
+    if ($r.Count -ne $b.Count) { return $false }
+    for ($i = 0; $i -lt $r.Count; $i++) {
+        if ($r[$i] -match ':(hover|active|focus|focus-within|checked)\b') { return $false }
+        $rt = if ($r[$i] -match '^([A-Za-z][\w-]*|\*)') { $Matches[1].ToLowerInvariant() } else { '' }
+        $bt = if ($b[$i] -match '^([A-Za-z][\w-]*|\*)') { $Matches[1].ToLowerInvariant() } else { '' }
+        if ($rt -ne $bt) { return $false }
+        $rc = @([regex]::Matches($r[$i], '\.([\w-]+)') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
+        foreach ($k in ([regex]::Matches($b[$i], '\.([\w-]+)') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })) { if ($rc -notcontains $k) { return $false } }
+    }
+    return $true
+}
+
+# Parse Razor markup into elements with parent links. Tracks quotes and parentheses so
+# attributes like onclick=@(() => Fire()) don't end the tag at '=>'.
+function Read-RazorElements([string] $markup) {
+    $els = New-Object System.Collections.Generic.List[object]
+    $stack = New-Object System.Collections.Generic.List[object]
+    $i = 0; $n = $markup.Length
+    while ($i -lt $n) {
+        $lt = $markup.IndexOf('<', $i); if ($lt -lt 0 -or $lt + 1 -ge $n) { break }
+        $next = $markup[$lt + 1]
+        if (-not ([char]::IsLetter($next) -or $next -eq '/')) { $i = $lt + 1; continue }
+        $j = $lt + 1; $q = [char]0; $depth = 0
+        while ($j -lt $n) {
+            $ch = $markup[$j]
+            if ($q -ne [char]0) { if ($ch -eq $q) { $q = [char]0 } }
+            elseif ($ch -eq '"' -or $ch -eq "'") { $q = $ch }
+            elseif ($ch -eq '(') { $depth++ } elseif ($ch -eq ')') { $depth-- }
+            elseif ($ch -eq '>' -and $depth -le 0) { break }
+            $j++
+        }
+        $tagText = $markup.Substring($lt, [Math]::Min($j, $n - 1) - $lt + 1)
+        $i = $j + 1
+        if ($tagText -match '^</\s*([\w.-]+)') {
+            $nm = $Matches[1].ToLowerInvariant()
+            for ($k = $stack.Count - 1; $k -ge 0; $k--) { if ($stack[$k].name -eq $nm) { $stack.RemoveRange($k, $stack.Count - $k); break } }
+            continue
+        }
+        if ($tagText -notmatch '^<([A-Za-z][\w.-]*)') { continue }
+        $el = [pscustomobject]@{
+            name = $Matches[1].ToLowerInvariant(); attrs = $tagText; line = (Get-LineAt $markup $lt)
+            parent = $(if ($stack.Count) { $stack[$stack.Count - 1] } else { $null })
+        }
+        $els.Add($el)
+        if (-not $tagText.EndsWith('/>')) { $stack.Add($el) }
+    }
+    return , $els
+}
+
+function Get-StaticClasses([string] $attrs) {
+    if ($attrs -notmatch '\bclass\s*=\s*"([^"]*)"') { return @() }
+    $v = [regex]::Replace($Matches[1], '@\([^)]*\)|@[\w.]+', ' ')
+    return @($v -split '\s+' | Where-Object { $_ -match '^[\w-]+$' } | ForEach-Object { $_.ToLowerInvariant() })
 }
 
 function Test-ScssFile([string] $file, [string] $rel) {
@@ -445,9 +558,67 @@ function Test-ScssFile([string] $file, [string] $rel) {
         if ($nestedInCard -or $sel -match '\.(card|tile)\b[^,{]*\s+[>]?\s*\.(card|tile)\b') {
             Add-Finding $rel $b.line 'nested-cards' 'info' "Card inside card ('$sel'). Nested containers stack visual noise; flatten with spacing, type and dividers." $sel
         }
-        if ($sel -match ':hover' -and $props.Count -gt 0) {
-            # tallied at project level against pointer-events
+        $b | Add-Member -NotePropertyName p -NotePropertyValue $props -Force
+    }
+
+    # ---- pointer-events / scrollbar-width rules, recorded project-wide for the Razor and scroll passes
+    foreach ($b in $parsed.blocks) {
+        if (-not ($b.PSObject.Properties.Name -contains 'p')) { continue }
+        $hasPe = $b.p.ContainsKey('pointer-events'); $hasSb = $b.p.ContainsKey('scrollbar-width')
+        if (-not ($hasPe -or $hasSb)) { continue }
+        foreach ($full in (Get-FullSelectors $b)) {
+            $cmp = Get-LastCompound $full
+            if (-not $cmp) { continue }
+            if ($hasPe) {
+                $v = $b.p['pointer-events'].resolved.Trim().ToLowerInvariant()
+                $state = @($cmp.pseudo | Where-Object { $_ -match '^(hover|active|focus|focus-within|checked|intro|outro)$' }).Count -gt 0
+                $Proj.peRules.Add([pscustomobject]@{ value = $v; cmp = $cmp; state = $state; file = $rel; line = $b.p['pointer-events'].line; selector = $full })
+            }
+            if ($hasSb) {
+                $v = $b.p['scrollbar-width'].resolved.Trim().ToLowerInvariant()
+                $Proj.sbRules.Add([pscustomobject]@{ on = ($v -ne 'none' -and $v -notmatch '^0(px)?$'); cmp = $cmp; file = $rel })
+            }
         }
+    }
+
+    # ---- scroll containers: collected now, judged after every stylesheet is read
+    $fileHasNoShrink = $text -match 'flex-shrink\s*:\s*0\b|flex\s*:\s*(none|0\s+0)\b'
+    foreach ($b in $parsed.blocks) {
+        if (-not ($b.PSObject.Properties.Name -contains 'p')) { continue }
+        $p = $b.p
+        $ov = if ($p.ContainsKey('overflow')) { $p['overflow'].resolved } else { '' }
+        $ox = if ($p.ContainsKey('overflow-x')) { $p['overflow-x'].resolved } else { $ov }
+        $oy = if ($p.ContainsKey('overflow-y')) { $p['overflow-y'].resolved } else { $ov }
+        $sx = $ox -match '^(scroll|auto)$'; $sy = $oy -match '^(scroll|auto)$'
+        if (-not ($sx -or $sy)) { continue }
+        $line = if ($p.ContainsKey('overflow-y') -and $sy) { $p['overflow-y'].line } elseif ($p.ContainsKey('overflow-x') -and $sx) { $p['overflow-x'].line } else { $p['overflow'].line }
+
+        $chain = @(); $a = $b; while ($a -and $a.selector -ne '<top>') { $chain += $a; $a = $a.parent }
+        $desc = @($parsed.blocks | Where-Object { $x = $_.parent; $hit = $false; while ($x) { if ([object]::ReferenceEquals($x, $b)) { $hit = $true; break }; $x = $x.parent }; $hit })
+        $hasP = { param($blk, $name, $rx) ($blk.PSObject.Properties.Name -contains 'p') -and $blk.p.ContainsKey($name) -and $blk.p[$name].resolved -match $rx }
+
+        $peChain = @($chain | Where-Object { & $hasP $_ 'pointer-events' '^\s*all' }).Count -gt 0
+        if (-not $peChain) {
+            # class-toggled variants of the container or an ancestor (Scoreboard.visible, Menu.open .list)
+            $peFulls = @($parsed.blocks | Where-Object { & $hasP $_ 'pointer-events' '^\s*all' } | ForEach-Object { Get-FullSelectors $_ })
+            $chainFulls = @($chain | ForEach-Object { Get-FullSelectors $_ })
+            foreach ($rf in $peFulls) { foreach ($cf in $chainFulls) { if (Test-SelectorVariant $rf $cf) { $peChain = $true; break } }; if ($peChain) { break } }
+        }
+        $peDesc = @($desc | Where-Object { & $hasP $_ 'pointer-events' '^\s*all' }).Count -gt 0
+        $sbChain = @($chain | Where-Object { & $hasP $_ 'scrollbar-width' '^(?!\s*(none|0(px)?)\s*$)' }).Count -gt 0
+        $shrinkDesc = @($desc | Where-Object { (& $hasP $_ 'flex-shrink' '^\s*0\s*$') -or (& $hasP $_ 'flex' '^\s*(none|0\s+0)') }).Count -gt 0
+
+        $dir = if ($p.ContainsKey('flex-direction')) { $p['flex-direction'].resolved } else { 'row' }
+        $wrap = ($p.ContainsKey('flex-wrap') -and $p['flex-wrap'].resolved -match '^wrap') -or ($p.ContainsKey('flex-flow') -and $p['flex-flow'].resolved -match '\bwrap\b')
+        $grid = $p.ContainsKey('display') -and $p['display'].resolved -match 'grid'
+        $mainAxis = (($dir -match '^column') -and $sy) -or (($dir -match '^row') -and $sx)
+
+        $Proj.scrollCandidates.Add([pscustomobject]@{
+                rel = $rel; full = $file; line = $line; selector = $b.selector; fulls = (Get-FullSelectors $b)
+                peLocal = ($peChain -or $peDesc); sbLocal = $sbChain
+                shrinkRisk = ($mainAxis -and -not $wrap -and -not $grid -and -not $shrinkDesc); fileHasNoShrink = $fileHasNoShrink
+                axis = $(if ($sy -and $sx) { 'both' } elseif ($sy) { 'y' } else { 'x' }); dir = $dir
+            })
     }
 }
 
@@ -554,12 +725,64 @@ function Test-RazorFile([string] $file, [string] $rel, $allScssText) {
     $emCount = ([regex]::Matches($markup, '\u2014|&mdash;')).Count
     if ($emCount -ge 6) { Add-Finding $rel 1 'em-dash-overuse' 'info' "$emCount em-dashes in UI copy: an AI cadence tell. Prefer commas, colons, periods." '' }
 
-    if ($markup -match '\b(onclick|@onclick|onmousedown|@onmousedown)\s*=') {
-        $Proj.onclickFiles += $rel
-        $sidecar = "$file.scss"
-        $sideText = if (Test-Path -LiteralPath $sidecar) { [IO.File]::ReadAllText($sidecar) } else { '' }
-        if ($sideText -notmatch 'pointer-events\s*:\s*all' -and -not $Proj.hasPointerAll) {
-            Add-Finding $rel 1 'no-pointer-events' 'error' "Has click handlers but no 'pointer-events: all' in its stylesheet or anywhere in the project. pointer-events defaults to none in s&box, so clicks and :hover never reach these panels and the cursor never frees. Add pointer-events: all on the interactive root (menus) or the specific buttons (HUD)." ''
+    # ---- interactive elements without pointer-events: all on themselves or an ancestor.
+    # pointer-events defaults to none and inherits; the Button control's built-in sheet only sets
+    # cursor: pointer. Hit testing (PanelInput) skips panels whose pointer-events is none.
+    $compName = [IO.Path]::GetFileNameWithoutExtension($file).ToLowerInvariant()
+    $els = Read-RazorElements ([regex]::Replace($markup, '@\*[\s\S]*?\*@', { param($m) ($m.Value -replace '[^\n]', ' ') }))
+    $mouseEvt = '(?i)(?<![\w-])@?on(click|mousedown|mouseup|mouseover|mouseout|mouseenter|mouseleave|mousemove|doubleclick|rightclick|middleclick|mousewheel)\s*='
+    $usable = @($Proj.peRules | Where-Object { $_.value -eq 'all' -and -not $_.state })
+    $stateOnly = @($Proj.peRules | Where-Object { $_.value -eq 'all' -and $_.state })
+    $blockers = @($Proj.peRules | Where-Object { $_.value -eq 'none' -and -not $_.state })
+    foreach ($el in $els) {
+        $cls = Get-StaticClasses $el.attrs
+        $hasEvt = $el.attrs -match $mouseEvt
+        $isButton = $el.name -eq 'button' -or ($cls -contains 'button') -or ($cls -contains 'btn')
+        if (-not ($hasEvt -or $isButton)) { continue }
+        if ($el.attrs -match 'pointer-events\s*:\s*all') { continue }
+
+        $covered = $false; $stateHit = $null; $node = $el; $self = $true
+        while ($node) {
+            $ncls = Get-StaticClasses $node.attrs
+            $nid = if ($node.attrs -match '\bid\s*=\s*"([\w-]+)"') { $Matches[1].ToLowerInvariant() } else { $null }
+            $names = @($node.name); if ($node.name -eq 'root') { $names += $compName }
+            $dyn = ($node.name -eq 'root') -or ($node.attrs -match '\bclass\s*=\s*"[^"]*@')
+            if ($node.attrs -match 'pointer-events\s*:\s*all') { $covered = $true; break }
+            # an explicit 'none' on the element itself beats an inherited 'all'
+            if ($self -and @($blockers | Where-Object { Test-CompoundMatch $_.cmp $names $ncls $nid $self $false }).Count -gt 0 -and -not @($usable | Where-Object { Test-CompoundMatch $_.cmp $names $ncls $nid $self $dyn }).Count) { break }
+            if (@($usable | Where-Object { Test-CompoundMatch $_.cmp $names $ncls $nid $self $dyn }).Count -gt 0) { $covered = $true; break }
+            if (-not $stateHit) { $stateHit = @($stateOnly | Where-Object { Test-CompoundMatch $_.cmp $names $ncls $nid $self $false }) | Select-Object -First 1 }
+            $node = $node.parent; $self = $false
+        }
+        # Events bubble (Panel.DispatchEventImmediate -> Parent), so a handler also fires when a child that
+        # takes pointer events is clicked.
+        if (-not $covered) {
+            foreach ($d in $els) {
+                $x = $d.parent; $under = $false
+                while ($x) { if ([object]::ReferenceEquals($x, $el)) { $under = $true; break }; $x = $x.parent }
+                if (-not $under) { continue }
+                if ($d.attrs -match 'pointer-events\s*:\s*all') { $covered = $true; break }
+                $dcls = Get-StaticClasses $d.attrs
+                $did = if ($d.attrs -match '\bid\s*=\s*"([\w-]+)"') { $Matches[1].ToLowerInvariant() } else { $null }
+                $ddyn = $d.attrs -match '\bclass\s*=\s*"[^"]*@'
+                if (@($usable | Where-Object { -not $_.cmp.global -and (Test-CompoundMatch $_.cmp @($d.name) $dcls $did $true $ddyn) }).Count -gt 0) { $covered = $true; break }
+            }
+        }
+        if ($covered) { continue }
+
+        $what = if ($hasEvt) { "has $([regex]::Match($el.attrs, $mouseEvt).Value.TrimEnd('=').Trim()) handler" } else { "is a button" }
+        $snip = ($el.attrs -replace '\s+', ' '); if ($snip.Length -gt 120) { $snip = $snip.Substring(0, 117) + '...' }
+        if ($stateHit) {
+            Add-Finding $rel $el.line 'pointer-events-state-only' 'error' "<$($el.name)> $what, but pointer-events: all is only set under a state selector ($($stateHit.selector) in $($stateHit.file):$($stateHit.line)). :hover/:active can never apply to a panel that does not already take pointer events, so it stays dead. Set pointer-events: all on the base rule." $snip
+        }
+        elseif ($usable.Count -eq 0) {
+            Add-Finding $rel $el.line 'no-pointer-events' 'error' "<$($el.name)> $what, but no stylesheet in the project sets pointer-events: all. It defaults to none (and the Button control's built-in style only sets cursor: pointer), so clicks, hover and the wheel never reach it, and the cursor never frees. Add pointer-events: all to the interactive root (menus) or to the controls (HUD)." $snip
+        }
+        elseif ($isPanelComponent) {
+            Add-Finding $rel $el.line 'no-pointer-events' 'warn' "<$($el.name)> $what, but no rule gives it or any ancestor in this PanelComponent pointer-events: all (default none, inherited). A PanelComponent's only parents are other PanelComponents up the GameObject tree and the screen root, so unless one of those sets it, it gets no clicks or hover. Verify with ui_hit_test on its centre." $snip
+        }
+        else {
+            Add-Finding $rel $el.line 'no-pointer-events' 'info' "<$($el.name)> $what, and nothing in this component gives it pointer-events: all. As a child panel it inherits from wherever it is placed, so it works only if every place that renders it sets pointer-events: all above it. Verify with ui_hit_test, or set it on the control itself so it doesn't depend on the parent." $snip
         }
     }
 }
@@ -585,6 +808,34 @@ $razor = @($files | Where-Object { $_.Extension -eq '.razor' })
 $cs = @($files | Where-Object { $_.Extension -eq '.cs' -and $_.Name -notmatch '\.razor\.cs$' })
 
 foreach ($f in $scss) { $Proj.scssFiles++; Test-ScssFile $f.FullName (Get-Rel $f.FullName) }
+
+# ---- scroll containers (needs every stylesheet's pointer-events / scrollbar-width rules)
+$globalSb = @($Proj.sbRules | Where-Object { $_.on -and ($_.cmp.tag -in @('rootpanel', 'root', '*')) }).Count -gt 0
+foreach ($sc in $Proj.scrollCandidates) {
+    $cmps = @($sc.fulls | ForEach-Object { Get-LastCompound $_ } | Where-Object { $_ })
+    # Another component's sidecar only styles that component's subtree, so only shared sheets count here.
+    $shared = { param($r) $r.file -eq $sc.rel -or $r.file -notmatch '\.(razor|cs)\.scss$' }
+    $sameAs = { param($rules) @($rules | Where-Object { $r = $_; (& $shared $r) -and @($cmps | Where-Object { $_.text -eq $r.cmp.text }).Count -gt 0 }).Count -gt 0 }
+    $peElsewhere = & $sameAs @($Proj.peRules | Where-Object { $_.value -eq 'all' -and -not $_.state })
+    $sbElsewhere = & $sameAs @($Proj.sbRules | Where-Object { $_.on })
+
+    if (-not $sc.peLocal -and -not $peElsewhere) {
+        # Only a top-level PanelComponent's own sheet sees the whole ancestor chain; anything else can inherit from elsewhere.
+        $razorPath = $sc.full -replace '\.scss$', ''
+        $topLevel = ($razorPath -match '\.razor$') -and (Test-Path -LiteralPath $razorPath) -and ([IO.File]::ReadAllText($razorPath) -match '@inherits\s+PanelComponent')
+        $sev = if ($topLevel) { 'warn' } else { 'info' }
+        $tail = if ($topLevel) { 'Unless a PanelComponent further up the GameObject tree sets it, the list cannot be scrolled.' } else { 'This sheet can inherit pointer-events from wherever its panels are placed; verify by hovering the list in play (ui_hit_test: the hit under the cursor must show PointerEvents All).' }
+        Add-Finding $sc.rel $sc.line 'scroll-no-pointer-events' $sev "Scroll container '$($sc.selector)' (overflow-$($sc.axis)) with no pointer-events: all on it, its ancestors or its children in this file. The wheel is only routed to UI when the panel under the cursor takes pointer events; otherwise it goes to the game (weapon switch), and the scrollbar can't be grabbed. $tail" $sc.selector
+    }
+    if (-not $sc.sbLocal -and -not $sbElsewhere -and -not $globalSb) {
+        Add-Finding $sc.rel $sc.line 'scroll-no-scrollbar' 'info' "Scroll container '$($sc.selector)' never sets scrollbar-width. It defaults to 0 in s&box, so no scrollbar is drawn: nothing tells the player there is more below, and there is nothing to drag. Add scrollbar-width: thin / auto / 6px (it inherits, so once on a menu root covers its lists), and scrollbar-color. Skip for feeds that are meant to look endless (chat, kill feed)." $sc.selector
+    }
+    if ($sc.shrinkRisk) {
+        $sev = if ($sc.fileHasNoShrink) { 'info' } else { 'warn' }
+        $extra = if ($sc.fileHasNoShrink) { ' This file sets flex-shrink: 0 somewhere, but not on a rule nested under this container; check it reaches the items.' } else { '' }
+        Add-Finding $sc.rel $sc.line 'scroll-children-shrink' $sev "Scroll container '$($sc.selector)' scrolls along its main axis ($($sc.dir), overflow-$($sc.axis)), but nothing gives its children flex-shrink: 0. s&box defaults flex-shrink to 1 and min-width/min-height to 0 (the web uses min-size auto), so the items squash to fit and nothing ever overflows: the scroll does nothing. Give the items flex-shrink: 0 (or a min-height).$extra" $sc.selector
+    }
+}
 foreach ($f in $razor) { $Proj.razorFiles++; Test-RazorFile $f.FullName (Get-Rel $f.FullName) $null }
 foreach ($f in $cs) {
     $t = [IO.File]::ReadAllText($f.FullName)

@@ -56,7 +56,22 @@ frame belong in `Tick()` / `OnUpdate()` setting `Style.Width = Length.Percent( h
 `Style.Left`, with the element captured via `@ref`. Rebuilding Razor to move a crosshair is a P2.
 
 **3. Interaction reaches the panel.** `onclick=@(...)`, `onmousedown`, `:hover` styles all need
-`pointer-events: all` on that panel or an ancestor (it inherits). Confirm with `ui_hit_test` at the
+`pointer-events: all` on that panel or an ancestor (it inherits). Facts that decide it:
+- The `Button` control's built-in sheet only sets `cursor: pointer`. A `<button>` is **not**
+  clickable by default; a pointer cursor over a dead button is the classic symptom.
+- Events bubble (`DispatchEventImmediate` -> `Parent`), so a handler on a `pointer-events: none`
+  parent still fires when a child that takes pointer events is clicked.
+- `pointer-events: all` set only under `:hover` / `:active` never applies: those states need the
+  panel to take pointer events first. Under a class set from code (`.open`, `.visible`) is fine.
+- A child `Panel` component inherits from wherever it is placed; a top-level `PanelComponent` only
+  from PanelComponents up its GameObject tree and the screen root.
+
+The scanner's `no-pointer-events` rule walks each `.razor` element tree: `<button>`, `.button` /
+`.btn`, and anything with `onclick` / `onmouse*` / `ondoubleclick` / `onrightclick` handlers, and
+checks every stylesheet for a rule that gives it, an ancestor, or a descendant `pointer-events: all`
+(class-toggled variants count). `warn` for top-level PanelComponents, `info` for child components,
+`error` when the project sets it nowhere; `pointer-events-state-only` when it is only set under a
+state pseudo-class. Confirm with `ui_hit_test` at the
 button's centre: the first hit whose `PointerEvents` is not `None` takes the click. Too broad is
 also a bug: `pointer-events: all` on a full-screen HUD root frees the mouse cursor and steals
 clicks from gameplay; scope it to menus or to the specific controls.

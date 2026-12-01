@@ -128,7 +128,11 @@ the finding still needs the concrete fix.
 | unsupported-property / css-custom-property / css-var | whole rule dropped at load | `scan.ps1` + console `Skipping malformed rule` |
 | unsupported-at-rule (`@media`...) | block skipped | `unsupported-at-rule` |
 | unsupported-unit (`ch`, `pt`...) | value parses to null | `unsupported-unit` |
-| no-pointer-events | buttons dead, hover never fires | `no-pointer-events` + `ui_hit_test` |
+| no-pointer-events | `<button>` / `.button` / `onclick` element with no `pointer-events: all` on itself, an ancestor or a child: dead, hover never fires | `no-pointer-events` + `ui_hit_test` |
+| pointer-events-state-only | `pointer-events: all` only under `:hover`: can never apply | `pointer-events-state-only` |
+| scroll-children-shrink | scroll list whose items squash (`flex-shrink` 1, `min-*` 0): never scrolls | `scroll-children-shrink` |
+| scroll-no-pointer-events | wheel goes to the game, scrollbar can't be grabbed | `scroll-no-pointer-events` |
+| scroll-no-scrollbar (info) | `scrollbar-width` defaults to 0: no visible bar, no hint there is more | `scroll-no-scrollbar` |
 | mouse-action-in-ui | `Input.Pressed("attack1")` in UI never fires over a pointer-events panel; release arrives alone | `mouse-action-in-ui` |
 | click-through | cursor shown, click on a gap fires the weapon | `ui_hit_test` on gaps |
 | font-missing | not in the project or engine: renders only where installed, otherwise a substitute face + `FontManager: Font '...' not found` | `font-missing` |
